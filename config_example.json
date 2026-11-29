@@ -1,0 +1,7 @@
+{
+  "es_path": "C:\\path\\to\\es.exe",
+  "plex_account_token": "your-plex-token",
+  "plex_client_identifier": "any-unique-name-for-this-program",
+  "friend_server_names": ["Friend's Server Name"],
+  "remote_cache_folder": "remote_cache"
+}

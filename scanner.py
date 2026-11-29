@@ -17,8 +17,8 @@ Used two ways:
   * python scanner.py          from the command line (prints progress)
   * run_scan(...)              called by the app's "Rescan Drives" button
 
-Requirements: Everything must be running, and ES_PATH in
-everything_search.py must point at es.exe.
+Requirements: Everything must be running, and "es_path" in config.json
+must point at es.exe (see everything_search.es_path).
 
 How it works, in two phases:
   1. SEARCH  - es.exe is run for every movie, several at once (see
@@ -142,6 +142,9 @@ def save_results(conn, movies, found, all_files):
             (path, place_id, size),
         )
 
+    # Decisions saved before es.exe was read as UTF-8 may have garbled names
+    # ("Am�lie"); match them to the correctly read files first.
+    links.repair_garbled_filenames(conn)
     # Put back the files you confirmed by hand (found again by name + size).
     links.restore_confirmed_locations(conn)
 

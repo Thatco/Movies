@@ -18,11 +18,38 @@ call these functions later.
 import csv
 import io
 import re
+import shutil
 import subprocess
+from pathlib import Path
 
-# Full path to es.exe (raw string so backslashes stay literal). Later this
-# will come from the program's config file instead of living in the code.
-ES_PATH = r"C:\Users\Amphy\Downloads\ES-1.1.0.38.x64\es.exe"
+from config import CONFIG_PATH, load_config
+
+_es_path = None  # found once by es_path(), then reused
+
+
+def es_path():
+    """Where es.exe is: config.json's "es_path", else es.exe on the PATH.
+
+    The location lives in config.json (gitignored) rather than here, so
+    your folder names never end up in the public repo.
+    """
+    global _es_path
+    if _es_path:
+        return _es_path
+    configured = None
+    if CONFIG_PATH.exists():
+        configured = load_config().get("es_path")
+    if configured and Path(configured).is_file():
+        _es_path = configured
+    elif shutil.which("es.exe"):
+        _es_path = shutil.which("es.exe")
+    else:
+        where = f"'{configured}' doesn't exist. " if configured else ""
+        raise RuntimeError(
+            f"Couldn't find es.exe. {where}Set \"es_path\" in config.json to the full path "
+            "of es.exe (Everything's command-line tool); see config_example.json."
+        )
+    return _es_path
 
 # Video file types to look for (same list as the PowerShell config).
 EXTENSIONS = ["mkv", "mp4", "avi", "wmv"]
@@ -57,7 +84,9 @@ def _run_es(words, whole_word):
     whole_word : if True, pass -w so "M" can't match "Madness.mkv".
     """
     # -csv gives machine-readable output; -size adds each file's size.
-    command = [ES_PATH, "-csv", "-size"]
+    # -cp 65001 makes es.exe write UTF-8. Without it, it writes the old DOS
+    # code page, and accented names ("Amélie") came out garbled ("Am�lie").
+    command = [es_path(), "-cp", "65001", "-csv", "-size"]
     if whole_word:
         command.append("-w")
     command += words
@@ -78,7 +107,7 @@ def _run_es(words, whole_word):
     if not completed.stdout.strip():
         raise RuntimeError(
             "es.exe returned nothing. Is Everything running, and is "
-            f"ES_PATH correct? {completed.stderr.strip()}"
+            f"es_path in config.json correct? {completed.stderr.strip()}"
         )
 
     results = []

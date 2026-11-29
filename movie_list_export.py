@@ -8,8 +8,9 @@ everything the database needs, including EVERY dated log of that film
 Files read from the export folder (the folder holding ratings.csv):
   ratings.csv        one row per rated film
   diary.csv          one row per diary entry, so a rewatched film has several
-  OrphanedDiary.csv  your hand-made diary-format file for entries Letterboxd
-                     has no film page for (no Letterboxd URI)
+  orphaned/diary.csv diary entries for films Letterboxd has no page for (no
+                     Letterboxd URI). Older exports here used a renamed copy,
+                     OrphanedDiary.csv, which is still read if present.
   watchlist.csv      films on your watchlist
 Any file except ratings.csv may be missing; it is skipped with a message.
 
@@ -40,22 +41,23 @@ import json
 import sys
 from pathlib import Path
 
-# Update this each time you download a fresh export from Letterboxd,
-# or just let the file picker below handle it.
-DEFAULT_CSV_PATH = Path(
-    r"C:\Users\Amphy\Programming Projects\MovieSearch\Exported from Letterboxd\letterboxd-thatco-2026-11-29-04-58-utc\ratings.csv"
-)
+# Unzip each Letterboxd export into its own folder inside this one (next to
+# this script). The newest export is picked automatically, so nothing here
+# needs editing, and no personal folder names live in the code.
+EXPORTS_FOLDER = Path(__file__).with_name("Exported from Letterboxd")
 
 OUTPUT_PATH = Path(__file__).with_name("MovieList.json")
 
 
 def find_csv_path() -> Path:
-    """Use the default export location if it exists, otherwise prompt."""
-    if DEFAULT_CSV_PATH.exists():
-        return DEFAULT_CSV_PATH
+    """The newest export's ratings.csv, or ask for one if none is found."""
+    found = sorted(EXPORTS_FOLDER.glob("*/ratings.csv"), key=lambda p: p.stat().st_mtime)
+    if found:
+        print(f"Using the newest export: {found[-1].parent.name}")
+        return found[-1]
 
     # Imported here so the script still runs where easygui isn't installed,
-    # as long as the default path above is valid.
+    # as long as an export is found in EXPORTS_FOLDER.
     import easygui
 
     chosen = easygui.fileopenbox(title="Select Letterboxd ratings.csv")
@@ -142,8 +144,8 @@ def add_diary(films: dict, rows: list[dict], label: str) -> None:
             "Rewatch": clean(row.get("Rewatch")).lower() == "yes",
             "Source": "diary",
         }
-        # The same entry can appear in both diary.csv and OrphanedDiary.csv;
-        # an identical log is only kept once.
+        # The same entry can appear in several diary files (diary.csv and an
+        # orphaned copy); an identical log is only kept once.
         if log not in film["Logs"]:
             film["Logs"].append(log)
         add_source(film, label)
@@ -199,10 +201,24 @@ def main() -> None:
     add_ratings(films, read_rows(csv_path))
     rated_only_count = len(films)
 
-    for name, label in (("diary.csv", "diary"), ("OrphanedDiary.csv", "orphaned diary")):
-        rows = read_optional(folder, name)
-        if rows is not None:
-            add_diary(films, rows, label)
+    rows = read_optional(folder, "diary.csv")
+    if rows is not None:
+        add_diary(films, rows, "diary")
+
+    # Orphaned diary entries (films with no Letterboxd page). Letterboxd's
+    # export puts them in orphaned/diary.csv; older exports here had a copy
+    # renamed to OrphanedDiary.csv. Every one found is read, and a log that
+    # appears in several is kept once (see add_diary).
+    orphan_files = [folder / "orphaned" / "diary.csv",
+                    folder / "OrphanedDiary.csv",
+                    folder / "orphaned" / "OrphanedDiary.csv"]
+    found_orphans = [path for path in orphan_files if path.exists()]
+    for path in found_orphans:
+        orphan_rows = read_rows(path)
+        add_diary(films, orphan_rows, "orphaned diary")
+        print(f"Read {len(orphan_rows)} orphaned diary entries from {path.relative_to(folder)}")
+    if not found_orphans:
+        print("No orphaned diary entries found (orphaned/diary.csv) - skipping them.")
     diary_only_count = len(films) - rated_only_count  # films absent from ratings.csv
 
     rows = read_optional(folder, "watchlist.csv")

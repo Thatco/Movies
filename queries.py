@@ -44,6 +44,7 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
+import datetime
 from pathlib import PureWindowsPath
 
 # Display order of place kinds in the sidebar.
@@ -626,6 +627,192 @@ def fetch_unmatched(conn, search, local_place_ids, excluded_folders):
                 continue
         results.append(UnmatchedFile(path, size, place_name, best, matched_to))
     return results
+
+
+# ----------------------------------------------------------------------
+# Bulk import: link well-named files without any network lookups
+# ----------------------------------------------------------------------
+# Only files of these types are considered (lowercase, with the dot).
+BULK_IMPORT_EXTENSIONS = (".mkv",)
+
+_RESOLUTION = re.compile(r"(?<![a-z0-9])(480p|576p|720p|1080p|2160p|4k)(?![a-z0-9])", re.IGNORECASE)
+# TV episode markers, checked in the file name and its folder's name:
+# S01E02, S01 E02, 1x02, "Season 2", "Episode 5".
+_EPISODE = re.compile(
+    r"(?<![a-z0-9])(s\d{1,2}\s?e\d{1,3}|\d{1,2}x\d{2}|season[\s._-]*\d+|episode[\s._-]*\d+)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+# Bonus material that sits next to films: extras, featurettes, trailers...
+_EXTRAS = re.compile(
+    r"(?<![a-z0-9])(extras?|featurettes?|bonus|trailers?|samples?|behind[\s._-]the[\s._-]scenes|"
+    r"deleted[\s._-]scenes?|making[\s._-]of|interviews?)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class ImportProposal:
+    """What Bulk Import suggests doing with one well-named file."""
+    path: str
+    size_bytes: int | None
+    place_name: str
+    title: str            # read from the file name
+    year: int             # read from the file name
+    resolution: str       # e.g. "1080p"
+    movie_id: int | None  # the library movie to link to; None = add a new movie
+    movie_label: str      # "Title (Year)" it would be linked to / added as
+    matched_to: str       # what the scanner currently matches it to (display only)
+    sure: bool            # ticked by default in the review window
+    note: str = ""        # why it isn't ticked, or anything worth a look
+
+
+def _title_match_key(title):
+    """A title reduced for matching a file name against the library.
+
+    Like _fold, plus the differences file names usually have: "&" written as
+    "and", and apostrophes dropped ("Oceans Eleven" = "Ocean's Eleven").
+    """
+    text = (title or "").replace("&", " and ").replace("'", "").replace("’", "")
+    return _fold(text)
+
+
+def _tidy_title(title):
+    """Capitalise an all-lowercase title from a file name ("the matrix" ->
+    "The Matrix"). Titles that already have capitals are left alone."""
+    return " ".join(word[:1].upper() + word[1:] for word in title.split()) if title == title.lower() else title
+
+
+def plan_bulk_import(conn, local_place_ids, excluded_folders, extensions=BULK_IMPORT_EXTENSIONS):
+    """Suggest a movie for every unconfirmed, well-named video file.
+
+    "Well-named" means the file name has a title, a year AND a resolution
+    tag ("Heat.1995.1080p.mkv"). TV episodes are skipped. Nothing is written
+    and nothing is looked up online: each file is matched against the movies
+    already in your library by title and year.
+
+      * Same title and year as one library movie: link to it (ticked).
+      * Year one off, several movies with that title and year, or a library
+        movie without a year: link suggested but not ticked, so you check it.
+      * Not in the library: add it as a new movie (ticked, unless the scanner
+        thinks the file is some other movie, in which case you check it).
+      * A file you already marked "not this movie" for the obvious match is
+        left out: you've made that decision already.
+
+    Returns (proposals, skipped) where skipped counts what was left out:
+    {"tv": n, "extras": n, "messy": n, "rejected": n, "other_type": n}.
+    """
+    unmatched = fetch_unmatched(conn, "", local_place_ids, excluded_folders)
+    deconfirmed = _load_deconfirmed(conn)
+
+    library = defaultdict(list)  # title key -> [(movie_id, title, year)]
+    for movie_id, title, year in conn.execute("SELECT id, title, year FROM movies"):
+        library[_title_match_key(title)].append((movie_id, title, year))
+
+    # Movies each file currently matches at strong/basic confidence.
+    current = defaultdict(set)
+    for movie_id, path in conn.execute(
+        "SELECT movie_id, path FROM locations WHERE confidence IN ('strong', 'basic')"
+    ):
+        current[path.casefold()].add(movie_id)
+
+    def label(title, year):
+        return f"{title} ({year})" if year else title
+
+    proposals = []
+    skipped = {"tv": 0, "extras": 0, "messy": 0, "rejected": 0, "other_type": 0}
+    for file in unmatched:
+        path = PureWindowsPath(file.path)
+        if path.suffix.casefold() not in extensions:
+            skipped["other_type"] += 1
+            continue
+        if _EPISODE.search(path.stem) or _EPISODE.search(path.parent.name):
+            skipped["tv"] += 1
+            continue
+        if _EXTRAS.search(path.stem) or _EXTRAS.search(path.parent.name):
+            skipped["extras"] += 1
+            continue
+        title, year = guess_title_year(file.path)
+        resolution = _RESOLUTION.search(path.stem)
+        # Release-group tags in front ("[snahp.it]Wind River") aren't title.
+        title = re.sub(r"^(\s*\[[^\]]*\])+\s*", "", title or "").strip()
+        if (not (title and year and resolution) or "[" in title
+                or year > datetime.date.today().year + 1):  # 2052 came from a hash, not a year
+            skipped["messy"] += 1
+            continue
+
+        name = path.name.casefold()
+        same_title = library.get(_title_match_key(title), [])
+        candidates = [m for m in same_title if (m[0], name, file.size_bytes) not in deconfirmed]
+        if same_title and not candidates:
+            skipped["rejected"] += 1
+            continue
+
+        exact = [m for m in candidates if m[2] == year]
+        near = [m for m in candidates if m[2] is not None and abs(m[2] - year) == 1]
+        undated = [m for m in candidates if m[2] is None]
+        # Movies the scanner matches it to that you haven't rejected.
+        live = {m for m in current.get(file.path.casefold(), set())
+                if (m, name, file.size_bytes) not in deconfirmed}
+        common = dict(
+            path=file.path, size_bytes=file.size_bytes, place_name=file.place_name,
+            title=title, year=year, resolution=resolution.group(1),
+            matched_to=file.matched_to,
+        )
+
+        if len(exact) == 1:
+            movie_id, movie_title, movie_year = exact[0]
+            proposals.append(ImportProposal(
+                **common, movie_id=movie_id, movie_label=label(movie_title, movie_year), sure=True,
+            ))
+        elif exact or near or undated:
+            movie_id, movie_title, movie_year = (exact or near or undated)[0]
+            if exact:
+                note = "Several movies in your library have this title and year"
+            elif near:
+                note = "The year is one off from the movie in your library"
+            else:
+                note = "The movie in your library has no year"
+            proposals.append(ImportProposal(
+                **common, movie_id=movie_id, movie_label=label(movie_title, movie_year),
+                sure=False, note=note,
+            ))
+        else:
+            # A library title from the same year that STARTS with this one:
+            # "Birdman" vs "Birdman or (The Unexpected Virtue of Ignorance)".
+            key = _title_match_key(title)
+            longer = [m for k, movies in library.items() if k.startswith(key + " ")
+                      for m in movies if m[2] == year
+                      and (m[0], name, file.size_bytes) not in deconfirmed]
+            if len(longer) == 1:
+                movie_id, movie_title, movie_year = longer[0]
+                proposals.append(ImportProposal(
+                    **common, movie_id=movie_id, movie_label=label(movie_title, movie_year),
+                    sure=False, note="Your library has a longer title starting with this one",
+                ))
+                continue
+            new_title = _tidy_title(title)
+            common["title"] = new_title  # the title the new movie will get
+            if live:
+                note = f"The scanner thinks this is {file.matched_to}"
+            elif "�" in new_title:
+                note = "The file name has unreadable characters; fix the title after importing"
+            else:
+                note = ""
+            proposals.append(ImportProposal(
+                **common, movie_id=None, movie_label=label(new_title, year), sure=not note, note=note,
+            ))
+
+    # The same new title with different years ("Our Hero Balthazar" 2025 and
+    # 2026) would become two movies; leave those for you to check.
+    years_by_title = defaultdict(set)
+    for p in proposals:
+        if p.movie_id is None:
+            years_by_title[_title_match_key(p.title)].add(p.year)
+    for p in proposals:
+        if p.movie_id is None and p.sure and len(years_by_title[_title_match_key(p.title)]) > 1:
+            p.sure = False
+            p.note = "Other files have this title with a different year"
+    return proposals, skipped
 
 
 def load_movie_choices(conn):

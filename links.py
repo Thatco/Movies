@@ -109,14 +109,20 @@ AUTO_CONFIRM_LEVELS = ("strong", "basic")
 # lookup can be stopped and resumed without repeating itself.
 MOVIE_COLUMNS = {"directors": "TEXT", "directors_checked": "TEXT"}
 
+# Columns added to `manual_movies` later. link_checked records that the
+# Letterboxd link finder (directors.find_manual_links) has tried this movie,
+# found or not, so a stopped run resumes without asking Letterboxd again.
+MANUAL_COLUMNS = {"link_checked": "TEXT"}
+
 
 def ensure_tables(conn):
-    """Create the tables above, and the extra movie columns, if missing."""
+    """Create the tables above, and the extra columns, if missing."""
     conn.executescript(SCHEMA)
-    existing = {row[1] for row in conn.execute("PRAGMA table_info(movies)")}
-    for name, column_type in MOVIE_COLUMNS.items():
-        if name not in existing:
-            conn.execute(f"ALTER TABLE movies ADD COLUMN {name} {column_type}")
+    for table, columns in (("movies", MOVIE_COLUMNS), ("manual_movies", MANUAL_COLUMNS)):
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, column_type in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {column_type}")
 
 
 def ensure_database(db_path):
@@ -219,7 +225,17 @@ def deconfirm_files(conn, items):
     return added
 
 
-def link_files(conn, movie_id, files):
+def _strong_basic_rivals(conn):
+    """(lowercase name, size) -> ids of movies the file matches at strong/basic."""
+    rivals_by_file = defaultdict(set)
+    for other_id, path, size in conn.execute(
+        "SELECT movie_id, path, size_bytes FROM locations WHERE confidence IN ('strong', 'basic')"
+    ):
+        rivals_by_file[(filename_of(path).casefold(), size)].add(other_id)
+    return rivals_by_file
+
+
+def link_files(conn, movie_id, files, rivals_by_file=None):
     """Link files to `movie_id`, fixing wrong matches along the way.
 
     `files` is a list of (path, size_bytes, current_movie_id), where
@@ -228,12 +244,12 @@ def link_files(conn, movie_id, files):
     marked "not this movie" for every OTHER movie it currently matches at
     strong or basic confidence plus the one it was listed under, so the
     wrong match doesn't linger. Returns how many files were newly confirmed.
+
+    rivals_by_file can be passed in (from _strong_basic_rivals) when linking
+    many movies in one go, so the matches are read once instead of per call.
     """
-    rivals_by_file = defaultdict(set)  # (lowercase name, size) -> movie ids
-    for other_id, path, size in conn.execute(
-        "SELECT movie_id, path, size_bytes FROM locations WHERE confidence IN ('strong', 'basic')"
-    ):
-        rivals_by_file[(filename_of(path).casefold(), size)].add(other_id)
+    if rivals_by_file is None:
+        rivals_by_file = _strong_basic_rivals(conn)
 
     rejected = []
     confirmed = []
@@ -258,6 +274,59 @@ def undeconfirm_files(conn, items):
     for movie_id, path, size in items:
         removed += _delete_decision(conn, "deconfirmed_links", movie_id, path, size)
     return removed
+
+
+# What a character that couldn't be read turned into. Before es.exe was
+# asked for UTF-8 (2026-11-29), accented letters came back as this, so
+# "Amélie" was saved as "Am�lie".
+GARBLED = "�"
+
+
+def repair_garbled_filenames(conn):
+    """Fix confirmed/deconfirmed files saved with unreadable characters.
+
+    Each saved name containing GARBLED is matched against the (now correctly
+    read) files on disk with the SAME size, treating each GARBLED as exactly
+    one unknown character. When exactly one file name fits, the saved name
+    and path are corrected, so the decision keeps working. Runs during a
+    scan's save step, after disk_files is rebuilt. Returns how many were fixed.
+    """
+    pending = conn.execute(
+        "SELECT 1 FROM confirmed_links WHERE instr(filename, ?) > 0 "
+        "UNION ALL SELECT 1 FROM deconfirmed_links WHERE instr(filename, ?) > 0 LIMIT 1",
+        (GARBLED, GARBLED),
+    ).fetchone()
+    if not pending:
+        return 0
+
+    names_by_size = defaultdict(dict)  # size -> {filename: a path it's at}
+    for path, size in conn.execute("SELECT path, size_bytes FROM disk_files"):
+        name = filename_of(path)
+        if GARBLED not in name:
+            names_by_size[size].setdefault(name, path)
+
+    fixed = 0
+    for table in ("confirmed_links", "deconfirmed_links"):
+        rows = conn.execute(
+            f"SELECT id, filename, size_bytes FROM {table} WHERE instr(filename, ?) > 0", (GARBLED,)
+        ).fetchall()
+        for row_id, filename, size in rows:
+            pattern = re.compile(
+                "".join("." if ch == GARBLED else re.escape(ch) for ch in filename), re.IGNORECASE
+            )
+            fits = [(name, path) for name, path in names_by_size.get(size, {}).items()
+                    if pattern.fullmatch(name)]
+            if len(fits) != 1:
+                continue  # gone, or ambiguous: leave it alone
+            name, path = fits[0]
+            # OR IGNORE + DELETE: if a correctly named copy of this decision
+            # already exists, the garbled duplicate is simply dropped.
+            conn.execute(f"UPDATE OR IGNORE {table} SET filename = ?, path = ? WHERE id = ?",
+                         (name, path, row_id))
+            conn.execute(f"DELETE FROM {table} WHERE id = ? AND instr(filename, ?) > 0",
+                         (row_id, GARBLED))
+            fixed += 1
+    return fixed
 
 
 def restore_confirmed_locations(conn):
@@ -384,9 +453,14 @@ def looks_like_letterboxd_link(text):
 
 
 def title_key(title):
-    """A title with case, accents and punctuation removed, for spotting duplicates."""
+    """A title with case, accents and punctuation removed, for spotting duplicates.
+
+    Apostrophes are dropped and "&" counts as "and", because file names and
+    Letterboxd often differ there ("Oceans Eleven" = "Ocean's Eleven").
+    """
+    text = (title or "").replace("&", " and ").replace("'", "").replace("’", "")
     plain = "".join(
-        c for c in unicodedata.normalize("NFKD", title or "") if not unicodedata.combining(c)
+        c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)
     )
     return re.sub(r"[\W_]+", " ", plain).casefold().strip()
 
@@ -434,6 +508,36 @@ def add_manual_movie(conn, title, year, url, directors=None):
         (cursor.lastrowid, url or None, slug),
     )
     return cursor.lastrowid, True
+
+
+def apply_bulk_import(conn, items):
+    """Save the rows you approved in the Bulk Import window.
+
+    `items` is a list of (path, size_bytes, movie_id, title, year). A
+    movie_id links the file to that library movie; None adds the title and
+    year as a new manually added movie first (once, however many files share
+    it: a 1080p and a 2160p copy end up under one movie). Runs inside one
+    run_write call, so it all saves together or not at all.
+
+    Returns (files_linked, movies_added).
+    """
+    rivals = _strong_basic_rivals(conn)
+    added_by_key = {}  # (title key, year) -> movie id, for new movies
+    movies_added = 0
+    files_by_movie = defaultdict(list)
+    for path, size, movie_id, title, year in items:
+        if movie_id is None:
+            key = (title_key(title), year)
+            if key not in added_by_key:
+                added_by_key[key], created = add_manual_movie(conn, title, year, None)
+                movies_added += created
+            movie_id = added_by_key[key]
+        files_by_movie[movie_id].append((path, size, None))
+
+    files_linked = 0
+    for movie_id, files in files_by_movie.items():
+        files_linked += link_files(conn, movie_id, files, rivals_by_file=rivals)
+    return files_linked, movies_added
 
 
 def update_manual_movie(conn, movie_id, title, year, url, directors=None):

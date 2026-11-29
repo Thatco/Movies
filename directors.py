@@ -281,6 +281,10 @@ FILM_URL = "https://letterboxd.com/film/{slug}/"
 # Pause between the requests of ONE lookup (a search, then the film page).
 LOOKUP_PAUSE = 0.4
 
+# Set once Letterboxd refuses a search, so later lookups this session don't
+# keep asking (and getting refused); they use address guessing instead.
+_search_refused = False
+
 
 @dataclass
 class Candidate:
@@ -385,8 +389,9 @@ def find_film(title, year, fetch=None, pause=time.sleep):
     """Find a film on Letterboxd from a title and (optional) year.
 
     Searches Letterboxd, picks the best-scoring result and returns that
-    film's FilmInfo. If the search shows nothing usable it tries the
-    addresses Letterboxd would normally use ("heat-1995", then "heat").
+    film's FilmInfo. If the search shows nothing usable, or Letterboxd
+    refuses to search (it blocks scripted searches), it tries the addresses
+    Letterboxd would normally use ("heat-1995", then "heat").
     Returns None if nothing was found. Raises DirectorFetchError if
     Letterboxd is refusing requests, and OSError if it can't be reached.
     """
@@ -395,13 +400,20 @@ def find_film(title, year, fetch=None, pause=time.sleep):
     if not title:
         return None
 
+    global _search_refused
     query = urllib.parse.quote_plus(f"{title} {year}" if year else title)
     candidates = []
-    try:
-        candidates = parse_search_results(fetch(SEARCH_URL.format(query=query))[1])
-    except urllib.error.HTTPError as error:
-        if error.code != 404:
-            raise
+    if not _search_refused:
+        try:
+            candidates = parse_search_results(fetch(SEARCH_URL.format(query=query))[1])
+        except DirectorFetchError:
+            # Letterboxd's search page refuses scripted requests (HTTP 403)
+            # while film pages still load. Skip search from now on and go
+            # straight to guessing the film's address below.
+            _search_refused = True
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
     if candidates:
         best = max(candidates[:10], key=lambda c: score_candidate(c, title, year))
         pause(LOOKUP_PAUSE)
@@ -421,6 +433,157 @@ def find_film(title, year, fetch=None, pause=time.sleep):
         if info.title and (year is None or info.year is None or abs(info.year - year) <= 1):
             return info
     return None
+
+
+# ----------------------------------------------------------------------
+# Finding Letterboxd links for manually added movies (after Bulk Import)
+# ----------------------------------------------------------------------
+# At least this many seconds between ANY two requests to Letterboxd during
+# the link finder. Deliberately slow: it runs over many movies, and we'd
+# rather take a while than hammer the site.
+LINK_FINDER_DELAY = 3.0
+
+
+class _Cancelled(Exception):
+    """Cancel was clicked while waiting to send the next request."""
+
+
+def count_links_pending(db_path=DB_PATH):
+    """How many manually added movies have no Letterboxd link and haven't been tried yet."""
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        links.ensure_tables(conn)
+        conn.commit()
+        return conn.execute(
+            "SELECT COUNT(*) FROM manual_movies mm JOIN movies m ON m.id = mm.movie_id "
+            "WHERE m.letterboxd_url IS NULL AND mm.link_checked IS NULL"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _same_film(info, title, year):
+    """True if a found page is the film we were after.
+
+    Checks the title two ways: is_confident_match (ignores case, accents,
+    punctuation) and the Letterboxd address form, which also forgives a
+    dropped apostrophe ("Oceans Eleven" vs "Ocean's Eleven").
+    """
+    if is_confident_match(info, title, year):
+        return True
+    if not info or not info.title:
+        return False
+    close_year = year is None or info.year is None or abs(year - info.year) <= 1
+    return close_year and slugify(info.title) == slugify(title)
+
+
+def find_manual_links(db_path=DB_PATH, progress=None, cancel_event=None,
+                      delay=LINK_FINDER_DELAY, fetch=fetch_page_with_url):
+    """Find the Letterboxd page of each manually added movie that has none.
+
+    Uses find_film (address guessing, since Letterboxd refuses scripted
+    searches), with at least `delay` seconds between every request. When a
+    page is clearly the same film, the movie gets its link and directors,
+    and Letterboxd's exact title and year (so a later Letterboxd export
+    merges into it automatically) unless another movie already has them.
+
+    Each movie is marked as tried, found or not, so a stopped run carries
+    on where it left off and never asks about the same film twice. Network
+    failures are NOT marked, so those movies are retried next time.
+
+    Returns a dict: found, not_found, remaining, cancelled, error.
+    """
+    summary = {"found": 0, "not_found": 0, "remaining": 0, "cancelled": False, "error": None}
+    last_request = [None]  # time of the previous request, for pacing
+
+    def polite_fetch(url):
+        # Wait until `delay` seconds have passed since the previous request
+        # (waking at once if Cancel is clicked), then fetch.
+        if last_request[0] is not None:
+            wait = delay - (time.monotonic() - last_request[0])
+            if wait > 0:
+                if cancel_event is not None:
+                    cancel_event.wait(wait)
+                else:
+                    time.sleep(wait)
+        if cancel_event is not None and cancel_event.is_set():
+            raise _Cancelled()
+        try:
+            return fetch(url)
+        finally:
+            last_request[0] = time.monotonic()
+
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        links.ensure_tables(conn)
+        conn.commit()
+        todo = conn.execute(
+            "SELECT m.id, m.title, m.year FROM manual_movies mm JOIN movies m ON m.id = mm.movie_id "
+            "WHERE m.letterboxd_url IS NULL AND mm.link_checked IS NULL ORDER BY mm.added_at, m.id"
+        ).fetchall()
+        total = len(todo)
+        summary["remaining"] = total
+        errors_in_a_row = 0
+
+        for done, (movie_id, title, year) in enumerate(todo):
+            if progress:
+                progress(done, total, "Finding Letterboxd links")
+            try:
+                # find_film's own short pauses are replaced by polite_fetch's pacing.
+                info = find_film(title, year, fetch=polite_fetch, pause=lambda _seconds: None)
+                errors_in_a_row = 0
+            except _Cancelled:
+                summary["cancelled"] = True
+                break
+            except DirectorFetchError as error:
+                summary["error"] = str(error)
+                break
+            except OSError:
+                errors_in_a_row += 1
+                if errors_in_a_row >= MAX_CONSECUTIVE_ERRORS:
+                    summary["error"] = (
+                        "Several requests in a row failed. Check your internet connection "
+                        "and try again; what was found so far is saved."
+                    )
+                    break
+                continue  # not marked as tried, so it's retried next run
+
+            if info and _same_film(info, title, year):
+                new_title, new_year = title, year
+                clash = conn.execute(
+                    "SELECT 1 FROM movies WHERE title = ? AND IFNULL(year, 0) = IFNULL(?, 0) AND id != ?",
+                    (info.title, info.year or year, movie_id),
+                ).fetchone()
+                if not clash:
+                    new_title, new_year = info.title, info.year or year
+                names = ", ".join(info.directors) or None
+                conn.execute(
+                    "UPDATE movies SET title = ?, year = ?, letterboxd_url = ?, "
+                    "directors = COALESCE(?, directors), "
+                    "directors_checked = CASE WHEN ? IS NULL THEN directors_checked ELSE datetime('now') END "
+                    "WHERE id = ?",
+                    (new_title, new_year, info.url, names, names, movie_id),
+                )
+                conn.execute(
+                    "UPDATE manual_movies SET letterboxd_url = ?, slug = ?, link_checked = datetime('now') "
+                    "WHERE movie_id = ?",
+                    (info.url, links.film_slug(info.url), movie_id),
+                )
+                summary["found"] += 1
+            else:
+                conn.execute(
+                    "UPDATE manual_movies SET link_checked = datetime('now') WHERE movie_id = ?",
+                    (movie_id,),
+                )
+                summary["not_found"] += 1
+            conn.commit()
+            summary["remaining"] -= 1
+        else:
+            if progress:
+                progress(total, total, "Finding Letterboxd links")
+    finally:
+        conn.close()
+    return summary
 
 
 # ----------------------------------------------------------------------
@@ -534,11 +697,12 @@ def main():
         query = urllib.parse.quote_plus(f"{title} {year}" if year else title)
         try:
             candidates = parse_search_results(fetch_page_with_url(SEARCH_URL.format(query=query))[1])
+            print(f"Search results for {title!r} {year or ''}: {len(candidates)}")
+            for candidate in candidates[:10]:
+                print(f"  score {score_candidate(candidate, title, year)}: {candidate}")
         except (DirectorFetchError, OSError) as error:
-            sys.exit(f"Couldn't search: {error}")
-        print(f"Search results for {title!r} {year or ''}: {len(candidates)}")
-        for candidate in candidates[:10]:
-            print(f"  score {score_candidate(candidate, title, year)}: {candidate}")
+            # Same as the app: carry on, find_film falls back to guessing addresses.
+            print(f"Search unavailable ({error})\nTrying the film's likely address instead...")
         try:
             info = find_film(title, year)
         except (DirectorFetchError, OSError) as error:

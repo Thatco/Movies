@@ -47,7 +47,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import quote_plus
 
 from PySide6.QtCore import (
@@ -719,6 +719,116 @@ class ManualMoviesDialog(QDialog):
         if ids:
             self.window_.remove_manual(ids)
             self.reload()
+
+
+class BulkImportDialog(QDialog):
+    """Review what Bulk Import suggests before anything is saved.
+
+    Rows are grouped: files to link to a movie already in your library, files
+    that become new movies, and doubtful ones to check first (unticked).
+    Untick anything that looks wrong; group rows tick/untick a whole group.
+    chosen() gives the ticked ImportProposal objects.
+    """
+
+    COLUMNS = ["File", "Title (from file)", "Year", "Res", "→ Movie", "Scanner's match", "Note"]
+
+    def __init__(self, parent, proposals, skipped):
+        super().__init__(parent)
+        self.setWindowTitle("Bulk Import Well-Named Files")
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(self.COLUMNS)
+        self.tree.header().setSectionResizeMode(QHeaderView.Interactive)
+        self.tree.setUniformRowHeights(True)  # keeps a long list quick
+
+        groups = [
+            ("Link to a movie already in your library",
+             [p for p in proposals if p.sure and p.movie_id is not None]),
+            ("Add as a new movie (title and year from the file name)",
+             [p for p in proposals if p.sure and p.movie_id is None]),
+            ("Check these first (not ticked)", [p for p in proposals if not p.sure]),
+        ]
+        self.tree.blockSignals(True)
+        for heading, members in groups:
+            if not members:
+                continue
+            group = QTreeWidgetItem([f"{heading}  ({len(members)})"])
+            group.setFlags(group.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
+            group.setFirstColumnSpanned(True)
+            font = group.font(0)
+            font.setBold(True)
+            group.setFont(0, font)
+            self.tree.addTopLevelItem(group)
+            for p in members:
+                row = QTreeWidgetItem([
+                    PureWindowsPath(p.path).name, p.title, str(p.year), p.resolution,
+                    p.movie_label + ("  (new)" if p.movie_id is None else ""),
+                    p.matched_to, p.note,
+                ])
+                row.setToolTip(0, p.path)
+                row.setFlags(row.flags() | Qt.ItemIsUserCheckable)
+                row.setCheckState(0, Qt.Checked if p.sure else Qt.Unchecked)
+                row.setData(0, Qt.UserRole, p)
+                group.addChild(row)
+            group.setExpanded(True)
+        self.tree.blockSignals(False)
+        for column, width in enumerate((300, 200, 50, 55, 220, 200, 260)):
+            self.tree.setColumnWidth(column, width)
+        self.tree.itemChanged.connect(self._update_summary)
+
+        skipped_text = (
+            f"Left out: {skipped['tv']} TV episodes, {skipped['extras']} extras/featurettes/samples, "
+            f"{skipped['messy']} files without a clear "
+            f"title + year + resolution, {skipped['rejected']} you already marked \"not this movie\". "
+            "Only drives and shares ticked in the sidebar are included, minus excluded folders."
+        )
+        intro = QLabel(
+            "Nothing has been saved yet. Untick anything that looks wrong, then Import. "
+            "No Letterboxd requests are made here."
+        )
+        intro.setWordWrap(True)
+        skipped_label = QLabel(skipped_text)
+        skipped_label.setWordWrap(True)
+        skipped_label.setStyleSheet("color: gray;")
+        self.summary = QLabel()
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Import selected")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(intro)
+        layout.addWidget(self.tree, stretch=1)
+        layout.addWidget(skipped_label)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.summary, stretch=1)
+        bottom.addWidget(self.buttons)
+        layout.addLayout(bottom)
+        self.resize(1200, 700)
+        self._update_summary()
+
+    def chosen(self):
+        """Every ticked proposal."""
+        picked = []
+        for g in range(self.tree.topLevelItemCount()):
+            group = self.tree.topLevelItem(g)
+            for i in range(group.childCount()):
+                row = group.child(i)
+                if row.checkState(0) == Qt.Checked:
+                    picked.append(row.data(0, Qt.UserRole))
+        return picked
+
+    def _update_summary(self, *_args):
+        picked = self.chosen()
+        links_ = sum(1 for p in picked if p.movie_id is not None)
+        new_movies = len({(p.title.casefold(), p.year) for p in picked if p.movie_id is None})
+        new_files = len(picked) - links_
+        self.summary.setText(
+            f"Selected: {links_} files to link to existing movies, "
+            f"{new_files} files as {new_movies} new movies."
+        )
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(bool(picked))
 
 
 class FileTree(QTreeWidget):
@@ -1497,6 +1607,14 @@ class MainWindow(QMainWindow):
         manual_action = QAction("&Manually Added Movies...", self)
         manual_action.triggered.connect(self.show_manual_movies)
         library_menu.addAction(manual_action)
+        library_menu.addSeparator()
+        bulk_action = QAction("&Bulk Import Well-Named Files...", self)
+        bulk_action.setToolTip("Link unconfirmed files named like Title.Year.1080p.mkv, with no online lookups")
+        bulk_action.triggered.connect(self.bulk_import)
+        library_menu.addAction(bulk_action)
+        self.find_links_action = QAction("&Find Letterboxd Links for Added Movies...", self)
+        self.find_links_action.triggered.connect(self.find_manual_links)
+        library_menu.addAction(self.find_links_action)
 
         # No shortcut is attached to these menu items: a window-wide Space
         # would steal spaces typed in the search box (and Backspace would
@@ -1598,6 +1716,95 @@ class MainWindow(QMainWindow):
             self._directors_done,
         )
 
+    def bulk_import(self):
+        """Library > Bulk Import: link well-named files, after a review."""
+        if self._thread is not None:
+            self._flash_status("Wait for the current task to finish first.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            proposals, skipped = queries.plan_bulk_import(
+                self.conn, self._checked_place_ids(["local", "network"]), self._excluded_folders()
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not proposals:
+            QMessageBox.information(
+                self, "Bulk Import",
+                "No unconfirmed, well-named files were found (named like Title.Year.1080p.mkv).",
+            )
+            return
+        dialog = BulkImportDialog(self, proposals, skipped)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        items = [(p.path, p.size_bytes, p.movie_id, p.title, p.year) for p in dialog.chosen()]
+        if not items:
+            return
+        ok, result = self._write_links(lambda conn: links.apply_bulk_import(conn, items))
+        if not ok:
+            return
+        linked, added = result
+        self.refresh_keep_position()
+        self._flash_status(f"Bulk Import: linked {linked} files; added {added} new movies.")
+        if added:
+            self.find_manual_links(just_added=added)
+
+    def find_manual_links(self, just_added=None):
+        """Slowly find Letterboxd pages for manually added movies without one."""
+        if self._thread is not None:
+            return
+        try:
+            pending = directors.count_links_pending(DB_PATH)
+        except sqlite3.Error as error:
+            QMessageBox.warning(self, "Find Letterboxd Links", f"Couldn't read the database:\n\n{error}")
+            return
+        if pending == 0:
+            if just_added is None:
+                QMessageBox.information(
+                    self, "Find Letterboxd Links",
+                    "Every manually added movie already has a link or has been tried.",
+                )
+            return
+        # About two pages per movie (the film's address with the year, then without).
+        minutes = max(1, round(pending * 2 * directors.LINK_FINDER_DELAY / 60))
+        lead = f"Added {just_added} new movies.\n\n" if just_added else ""
+        answer = QMessageBox.question(
+            self, "Find Letterboxd Links",
+            f"{lead}Find Letterboxd pages for {pending} added movies now?\n\n"
+            f"It goes slowly on purpose (at most one request every "
+            f"{directors.LINK_FINDER_DELAY:g} seconds), so up to about {minutes} minutes. "
+            "You can keep using the program and cancel any time: what's found is saved, "
+            "and the next run carries on from there (Library menu).",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._start_task(
+            "Finding Letterboxd links",
+            lambda progress, note, cancel: directors.find_manual_links(
+                DB_PATH, progress=progress, cancel_event=cancel
+            ),
+            self._links_found_done,
+        )
+
+    def _links_found_done(self, summary):
+        self.refresh_keep_position()
+        found = summary["found"]
+        text = f"Found Letterboxd links for {found} movies"
+        if summary["not_found"]:
+            text += f"; {summary['not_found']} not found (add those by hand with Edit or Look up)"
+        if summary["error"]:
+            QMessageBox.warning(
+                self, "Find Letterboxd Links",
+                f"{summary['error']}\n\n{text}. Still to do: {summary['remaining']}.",
+            )
+        elif summary["cancelled"]:
+            self._flash_status(f"Stopped. {text}. {summary['remaining']} still to do.")
+        else:
+            self._flash_status(text + ".")
+        # Letterboxd's exact title may now match a film in your export.
+        self.check_merges()
+
     def _directors_done(self, summary):
         self.refresh_keep_position()
         self._fit_column(DIRECTOR_COLUMN)  # the column was empty until now
@@ -1658,6 +1865,7 @@ class MainWindow(QMainWindow):
         self.rescan_action.setEnabled(not running)
         self.plex_action.setEnabled(not running)
         self.directors_action.setEnabled(not running)
+        self.find_links_action.setEnabled(not running)
         self.task_label.setText(f"{self._task_text}..." if running else "")
         self.task_progress.setRange(0, 0)  # "busy" animation until real numbers arrive
         for widget in (self.task_label, self.task_progress, self.cancel_button):
