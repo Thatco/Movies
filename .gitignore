@@ -1,15 +1,23 @@
-SEResults.txt 
-MovieList.json
+# Everything the app reads and writes: the database (file paths and
+# hand-made work), Letterboxd exports, Plex cache, window settings.
+data/
+
+# Your settings and secrets (Plex token, es.exe location).
+config.json
+
+# Python
 __pycache__/
 venv/
+.venv/
+
+# Safety nets: never commit databases, programs or notes by accident.
+*.db
+*.exe
+*.md
+
+# Legacy PowerShell version: local config and outputs (legacy/powershell/).
 Config.local.psd1
 API call.ps1
 Output Text Files/
 Config Text Files/
-Exported from Letterboxd/
-*.exe
-*.db
-*.md
-config.json
-remote_cache/
-ui_settings.json
+SEResults.txt

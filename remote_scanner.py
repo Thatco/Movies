@@ -31,8 +31,7 @@ from pathlib import Path
 from everything_search import get_search_friendly_title
 from plex_remote import get_remote_movies
 
-HERE = Path(__file__).parent
-DB_PATH = HERE / "movies.db"
+from config import DB_PATH
 
 # How many years apart two releases may be and still count as the same movie.
 YEAR_TOLERANCE = 1

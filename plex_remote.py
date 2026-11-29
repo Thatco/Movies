@@ -24,7 +24,7 @@ from pathlib import Path
 
 import requests
 
-from config import HERE, load_config
+from config import HERE, REMOTE_CACHE_DIR, load_config
 
 REQUEST_TIMEOUT = 30  # seconds to wait before giving up on a server
 CONNECT_TIMEOUT = 10  # shorter wait per address while finding one that answers
@@ -175,7 +175,10 @@ def get_remote_movies(config=None, peek=False, interactive=True, progress=None, 
                 The app passes its own so notes can be shown in a window.
     """
     config = config or load_config()
-    cache_folder = HERE / config["remote_cache_folder"]  # absolute paths also work
+    # data/remote_cache unless config.json names another folder
+    # (relative to the project folder, or absolute).
+    folder = config.get("remote_cache_folder")
+    cache_folder = HERE / folder if folder else REMOTE_CACHE_DIR
     cache_folder.mkdir(parents=True, exist_ok=True)
 
     server_names = config["friend_server_names"]

@@ -114,7 +114,7 @@ import queries
 import scanner
 from settings import load_settings, save_settings
 
-DB_PATH = Path(__file__).parent / "movies.db"
+from config import DB_PATH
 
 # Delay (milliseconds) after the last change before the list is refreshed,
 # so typing quickly in the search box doesn't re-run the query per letter.

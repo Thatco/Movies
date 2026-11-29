@@ -41,12 +41,10 @@ import json
 import sys
 from pathlib import Path
 
-# Unzip each Letterboxd export into its own folder inside this one (next to
-# this script). The newest export is picked automatically, so nothing here
-# needs editing, and no personal folder names live in the code.
-EXPORTS_FOLDER = Path(__file__).with_name("Exported from Letterboxd")
-
-OUTPUT_PATH = Path(__file__).with_name("MovieList.json")
+# Unzip each Letterboxd export into its own folder inside EXPORTS_FOLDER
+# (data/letterboxd-exports, see config.py). The newest export is picked
+# automatically, so nothing here needs editing.
+from config import EXPORTS_FOLDER, MOVIE_LIST_PATH as OUTPUT_PATH
 
 
 def find_csv_path() -> Path:

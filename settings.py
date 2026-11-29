@@ -2,13 +2,13 @@
 settings.py
 
 Saves and loads the window's remembered state (zoom, window size, which
-filters are ticked, excluded folders, ...) in ui_settings.json next to the
-program. It's a plain text file, so you can open it, read it, or delete it
-to go back to the defaults.
+filters are ticked, excluded folders, ...) in data/ui_settings.json (see
+config.py). It's a plain text file, so you can open it, read it, or delete
+it to go back to the defaults.
 
 This is separate from config.json on purpose: config.json holds secrets
 and tool locations (set once), while ui_settings.json holds things the app
-rewrites constantly. Add ui_settings.json to .gitignore.
+rewrites constantly. Both are kept out of git.
 
 Design notes:
   * A missing, unreadable, or outdated file never crashes the app; it just
@@ -20,7 +20,7 @@ Design notes:
 import json
 from pathlib import Path
 
-SETTINGS_PATH = Path(__file__).parent / "ui_settings.json"
+from config import UI_SETTINGS_PATH as SETTINGS_PATH
 
 # Bump this if the layout of the saved data changes in a way that old files
 # can't be understood; old files are then ignored instead of misread.

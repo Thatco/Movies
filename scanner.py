@@ -39,8 +39,7 @@ from pathlib import Path, PureWindowsPath
 import links
 from everything_search import find_movie_files, list_all_video_files, match_confidence
 
-HERE = Path(__file__).parent
-DB_PATH = HERE / "movies.db"
+from config import DB_PATH
 
 # How many es.exe searches run at the same time. Each search is a separate
 # little process, so running several at once is much faster than one by one.

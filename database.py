@@ -26,9 +26,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-HERE = Path(__file__).parent
-DB_PATH = HERE / "movies.db"
-JSON_PATH = HERE / "MovieList.json"
+from config import DB_PATH, MOVIE_LIST_PATH as JSON_PATH
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS movies (
@@ -173,4 +171,6 @@ def main():
     conn.close()
 
 
-main()
+# Only when run directly (python database.py); importing it does nothing.
+if __name__ == "__main__":
+    main()

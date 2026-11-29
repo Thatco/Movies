@@ -56,8 +56,7 @@ from pathlib import Path
 
 import links
 
-HERE = Path(__file__).parent
-DB_PATH = HERE / "movies.db"
+from config import DB_PATH
 
 # Seconds to wait between pages.
 REQUEST_DELAY = 1.0
