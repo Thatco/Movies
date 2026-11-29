@@ -43,7 +43,7 @@ from pathlib import Path
 # Update this each time you download a fresh export from Letterboxd,
 # or just let the file picker below handle it.
 DEFAULT_CSV_PATH = Path(
-    r"C:\Users\Amphy\Programming Projects\MovieSearch\Exported from Letterboxd\letterboxd-thatco-2026-10-11-06-42-utc\ratings.csv"
+    r"C:\Users\Amphy\Programming Projects\MovieSearch\Exported from Letterboxd\letterboxd-thatco-2026-11-29-04-58-utc\ratings.csv"
 )
 
 OUTPUT_PATH = Path(__file__).with_name("MovieList.json")

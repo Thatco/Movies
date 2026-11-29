@@ -26,11 +26,18 @@ connection. (The director lookup, directors.py, writes on its own connection
 too, only while "Get Directors" is running.)
 
 Tabs above the list: All / Watched / Watchlist / Confirmed / Deconfirmed /
-Unmatched files.
+Unmatched files (every video file you haven't confirmed yet, matched or not).
+
+Movies that aren't in your Letterboxd export can be added by pasting their
+Letterboxd link into the "Link to a movie" box (see AddMovieDialog). They are
+listed under Library > Manually Added Movies, which also shows (and lets you
+merge) any that duplicate a film now in your Letterboxd list.
 
 Keys (with file rows selected in the list):
     Space      confirm / remove confirmation   (Unmatched tab: link to a movie)
     Backspace  deconfirm ("not this movie") / restore
+    L          link the file to a different movie (any tab)
+    F          Auto-Find on Letterboxd & Link (looks the file up from its name)
 
 Run with:  python app.py
 Requires:  python -m pip install PySide6
@@ -75,6 +82,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QGroupBox,
     QHeaderView,
     QHBoxLayout,
@@ -317,10 +325,15 @@ class LinkMovieDialog(QDialog):
 
     Type any words of the title (any order, accents ignored); Up/Down move
     through the matches while the cursor stays in the search box, and Enter
-    accepts. selected_movie() then gives (movie_id, title, year).
+    accepts. With the box empty, every movie in your list is shown.
+    selected_movie() then gives (movie_id, title, year).
+
+    Paste a Letterboxd link instead (letterboxd.com/film/... or boxd.it/...)
+    to add a movie that isn't in your list: the list then offers a single
+    "add from link" entry and selected_link() gives the pasted address.
     """
 
-    def __init__(self, parent, file_label, choices, initial_text):
+    def __init__(self, parent, file_label, choices, initial_text, note=""):
         super().__init__(parent)
         self.setWindowTitle("Link to a movie")
         self.choices = choices
@@ -329,8 +342,14 @@ class LinkMovieDialog(QDialog):
         label.setTextFormat(Qt.PlainText)  # file names can contain < and &
         label.setWordWrap(True)
 
+        note_label = QLabel(note)
+        note_label.setTextFormat(Qt.PlainText)
+        note_label.setWordWrap(True)
+        note_label.setVisible(bool(note))
+        self.count_label = QLabel()
+
         self.search = QLineEdit(initial_text)
-        self.search.setPlaceholderText("Type part of the movie's title...")
+        self.search.setPlaceholderText("Type part of the title, or paste a Letterboxd link...")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._refilter)
         self.search.installEventFilter(self)
@@ -345,10 +364,12 @@ class LinkMovieDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.addWidget(label)
+        layout.addWidget(note_label)
         layout.addWidget(self.search)
+        layout.addWidget(self.count_label)
         layout.addWidget(self.list, stretch=1)
         layout.addWidget(self.buttons)
-        self.resize(520, 480)
+        self.resize(520, 520)
 
         self._refilter()
         self.search.setFocus()
@@ -356,13 +377,23 @@ class LinkMovieDialog(QDialog):
 
     def _refilter(self):
         self.list.clear()
-        for choice in queries.filter_choices(self.choices, self.search.text()):
+        text = self.search.text()
+        if links.looks_like_letterboxd_link(text):
+            item = QListWidgetItem("➕  Add this film from its Letterboxd link")
+            item.setData(Qt.UserRole, ("link", text.strip()))
+            self.list.addItem(item)
+            self.list.setCurrentRow(0)
+            self.count_label.setText("For a film that isn't in your Letterboxd list.")
+            self.buttons.button(QDialogButtonBox.Ok).setEnabled(True)
+            return
+        for choice in queries.filter_choices(self.choices, text):
             text = f"{choice.title} ({choice.year})" if choice.year else choice.title
             item = QListWidgetItem(text)
             item.setData(Qt.UserRole, (choice.movie_id, choice.title, choice.year))
             self.list.addItem(item)
         if self.list.count():
             self.list.setCurrentRow(0)
+        self.count_label.setText(f"{self.list.count()} of {len(self.choices)} movies")
         self.buttons.button(QDialogButtonBox.Ok).setEnabled(self.list.count() > 0)
 
     def eventFilter(self, obj, event):
@@ -374,8 +405,269 @@ class LinkMovieDialog(QDialog):
         return super().eventFilter(obj, event)
 
     def selected_movie(self):
+        """(movie_id, title, year) of the chosen movie, or None (also when
+        the "add from link" entry is chosen)."""
         item = self.list.currentItem()
-        return item.data(Qt.UserRole) if item else None
+        data = item.data(Qt.UserRole) if item else None
+        return None if data is None or data[0] == "link" else data
+
+    def selected_link(self):
+        """The pasted Letterboxd link if the "add from link" entry is chosen."""
+        item = self.list.currentItem()
+        data = item.data(Qt.UserRole) if item else None
+        return data[1] if data and data[0] == "link" else None
+
+
+class AddMovieDialog(QDialog):
+    """Confirm (and correct) the details of a movie about to be added.
+
+    Used when you paste a Letterboxd link and by Auto-Find on Letterboxd.
+    Pre-filled from the Letterboxd page; if nothing could be read, the boxes
+    hold whatever is known (for Auto-Find, the title and year guessed from
+    the file name). Every box is editable. The Link box can be changed to the
+    right film's address and "Look up" re-reads the details from it.
+    values() gives (title, year or None, directors, link).
+
+    Optional extras:
+      file_label  the file being linked, shown at the top
+      position    (number, total) when stepping through several files
+      lookup      function(link) -> FilmInfo (may raise) behind "Look up"
+      message     replaces the default instruction text
+      allow_skip  adds a Skip button (check `skipped` afterwards); Cancel
+                  then reads "Stop" and ends the whole run
+    """
+
+    def __init__(self, parent, url, info, error=None, file_label="", position=None,
+                 lookup=None, message=None, allow_skip=False):
+        super().__init__(parent)
+        title_text = "Add a movie from Letterboxd"
+        if position:
+            title_text += f" ({position[0]} of {position[1]})"
+        self.setWindowTitle(title_text)
+        self.lookup = lookup
+        self.skipped = False
+
+        self.title_edit = QLineEdit(info.title or "" if info else "")
+        self.year_edit = QLineEdit(str(info.year) if info and info.year else "")
+        self.year_edit.setMaxLength(4)
+        self.year_edit.setPlaceholderText("e.g. 1986")
+        self.directors_edit = QLineEdit(", ".join(info.directors) if info else "")
+        self.link_edit = QLineEdit(info.url if info and info.url else url)
+        self.link_edit.setPlaceholderText("letterboxd.com/film/... or boxd.it/...")
+        self.link_edit.installEventFilter(self)  # Enter here means "Look up"
+
+        if message:
+            text = message
+        elif error:
+            text = f"Couldn't read the page ({error}). Fill in the details yourself:"
+        elif info and not (info.title and info.year):
+            text = "Some details couldn't be read from the page. Please check them:"
+        else:
+            text = "Check the details, then add the movie:"
+        self.intro = QLabel(text)
+        self.intro.setWordWrap(True)
+
+        link_row = QHBoxLayout()
+        link_row.addWidget(self.link_edit, stretch=1)
+        self.lookup_button = QPushButton("Look up")
+        self.lookup_button.setToolTip("Read the title, year and director(s) from this link")
+        self.lookup_button.setAutoDefault(False)
+        self.lookup_button.setVisible(lookup is not None)
+        self.lookup_button.clicked.connect(self._look_up)
+        link_row.addWidget(self.lookup_button)
+
+        form = QFormLayout()
+        form.addRow("Title", self.title_edit)
+        form.addRow("Year", self.year_edit)
+        form.addRow("Director(s)", self.directors_edit)
+        form.addRow("Link", link_row)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Add movie")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        self.skip_button = None
+        if allow_skip:
+            self.buttons.button(QDialogButtonBox.Cancel).setText("Stop")
+            self.skip_button = self.buttons.addButton("Skip", QDialogButtonBox.ActionRole)
+            self.skip_button.clicked.connect(self._skip)
+
+        layout = QVBoxLayout(self)
+        if file_label:
+            file_line = QLabel(file_label)
+            file_line.setTextFormat(Qt.PlainText)  # file names can contain < and &
+            file_line.setWordWrap(True)
+            layout.addWidget(file_line)
+        layout.addWidget(self.intro)
+        layout.addLayout(form)
+        layout.addWidget(self.buttons)
+        self.resize(540, 260)
+        self.title_edit.setFocus()
+        self.title_edit.selectAll()
+
+    def eventFilter(self, obj, event):
+        if (obj is self.link_edit and event.type() == QEvent.KeyPress
+                and event.key() in (Qt.Key_Return, Qt.Key_Enter) and self.lookup):
+            self._look_up()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _look_up(self):
+        """Re-read the details from whatever is in the Link box."""
+        if not self.lookup:
+            return
+        link = self.link_edit.text().strip()
+        if not links.looks_like_letterboxd_link(link):
+            self.intro.setText("Paste a letterboxd.com or boxd.it link first, then press Look up.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            info = self.lookup(link)
+        except (directors.DirectorFetchError, OSError, ValueError) as problem:
+            self.intro.setText(f"Couldn't read that link ({problem}). Check it, or fill in the details yourself:")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.title_edit.setText(info.title or self.title_edit.text())
+        self.year_edit.setText(str(info.year) if info.year else self.year_edit.text())
+        self.directors_edit.setText(", ".join(info.directors))
+        self.link_edit.setText(info.url or link)
+        self.intro.setText("Looked up from the link. Check the details, then add the movie:")
+
+    def _skip(self):
+        self.skipped = True
+        self.reject()
+
+    def accept(self):
+        year = self.year_edit.text().strip()
+        if not self.title_edit.text().strip():
+            QMessageBox.warning(self, "Add a movie", "Please enter the movie's title.")
+        elif year and not (year.isdigit() and 1870 <= int(year) <= 2200):
+            QMessageBox.warning(self, "Add a movie", "The year should be four digits, like 1986 (or empty).")
+        else:
+            super().accept()
+
+    def values(self):
+        year = self.year_edit.text().strip()
+        return (
+            self.title_edit.text().strip(),
+            int(year) if year else None,
+            self.directors_edit.text().strip(),
+            self.link_edit.text().strip(),
+        )
+
+
+class ManualMoviesDialog(QDialog):
+    """The Manually Added Movies list, with merge review.
+
+    Top: every movie you added by hand and where it stands. Bottom: every
+    potential merge, including ones you earlier said No to, each of which
+    you can merge now. The window does the actual changes (so the main list
+    refreshes); this dialog just reloads itself afterwards.
+    """
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window_ = window
+        self.setWindowTitle("Manually Added Movies")
+
+        self.movies = QTreeWidget()
+        self.movies.setHeaderLabels(["Title", "Year", "Director", "Files", "Status"])
+        self.movies.setRootIsDecorated(False)
+        self.movies.setSelectionMode(QTreeWidget.ExtendedSelection)
+        self.movies.header().setSectionResizeMode(QHeaderView.Interactive)
+        self.remove_button = QPushButton("Remove selected")
+        self.remove_button.setToolTip(
+            "Removes it from this list. If it isn't in your Letterboxd list yet, "
+            "the movie and its file links are deleted too (files on disk are never touched)."
+        )
+        self.remove_button.clicked.connect(self._remove_selected)
+
+        self.merges = QListWidget()
+        self.merges.setSelectionMode(QListWidget.ExtendedSelection)
+        self.merge_button = QPushButton("Merge selected")
+        self.merge_all_button = QPushButton("Merge all")
+        self.merge_button.clicked.connect(lambda: self._merge(selected_only=True))
+        self.merge_all_button.clicked.connect(lambda: self._merge(selected_only=False))
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+
+        top_buttons = QHBoxLayout()
+        top_buttons.addWidget(self.remove_button)
+        top_buttons.addStretch(1)
+        merge_buttons = QHBoxLayout()
+        merge_buttons.addWidget(self.merge_button)
+        merge_buttons.addWidget(self.merge_all_button)
+        merge_buttons.addStretch(1)
+        merge_buttons.addWidget(close)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("<b>Movies you added by hand</b>"))
+        layout.addWidget(self.movies, stretch=2)
+        layout.addLayout(top_buttons)
+        layout.addWidget(QLabel(
+            "<b>Possible merges</b> &mdash; a manual movie that looks like a film "
+            "now in your Letterboxd list (manual &rarr; Letterboxd)"
+        ))
+        layout.addWidget(self.merges, stretch=1)
+        layout.addLayout(merge_buttons)
+        self.resize(720, 560)
+        self.reload()
+
+    def reload(self):
+        conn = self.window_.conn
+        manual = links.list_manual_movies(conn)
+        candidates = links.find_merge_candidates(conn, include_declined=True)
+        duplicate_of = {c.manual_id: c for c in candidates}
+
+        self.movies.clear()
+        for movie in manual:
+            if movie.in_list:
+                status = "Now in your Letterboxd list"
+            elif movie.movie_id in duplicate_of:
+                other = duplicate_of[movie.movie_id]
+                status = f"Possible duplicate of {other.target_title} ({other.target_year or '?'})"
+            else:
+                status = "Added manually"
+            item = QTreeWidgetItem([
+                movie.title, str(movie.year or ""), movie.directors or "",
+                str(movie.files) if movie.files else "", status,
+            ])
+            item.setData(0, Qt.UserRole, movie.movie_id)
+            self.movies.addTopLevelItem(item)
+        for column, width in enumerate((230, 55, 150, 45, 220)):
+            self.movies.setColumnWidth(column, width)
+
+        self.merges.clear()
+        for c in candidates:
+            text = (
+                f"{c.manual_title} ({c.manual_year or '?'})  \u2192  "
+                f"{c.target_title} ({c.target_year or '?'})"
+            )
+            if c.declined:
+                text += "   (you said No earlier)"
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, (c.manual_id, c.target_id))
+            self.merges.addItem(item)
+        has_merges = self.merges.count() > 0
+        self.merge_button.setEnabled(has_merges)
+        self.merge_all_button.setEnabled(has_merges)
+        self.remove_button.setEnabled(bool(manual))
+
+    def _merge(self, selected_only):
+        items = self.merges.selectedItems() if selected_only else [
+            self.merges.item(i) for i in range(self.merges.count())
+        ]
+        pairs = list(dict.fromkeys(item.data(Qt.UserRole) for item in items))
+        if pairs:
+            self.window_.merge_pairs(pairs)
+            self.reload()
+
+    def _remove_selected(self):
+        ids = [item.data(0, Qt.UserRole) for item in self.movies.selectedItems()]
+        if ids:
+            self.window_.remove_manual(ids)
+            self.reload()
 
 
 class FileTree(QTreeWidget):
@@ -462,6 +754,9 @@ class MainWindow(QMainWindow):
             # on screen (so the width of the list is known).
             QTimer.singleShot(0, self.fit_columns)
         self._ready = True
+        # Once the window is up, offer to merge any manually added movies that
+        # now appear in the Letterboxd list (e.g. after re-running database.py).
+        QTimer.singleShot(400, self.check_merges)
 
     # ------------------------------------------------------------------
     # Building the window
@@ -548,6 +843,14 @@ class MainWindow(QMainWindow):
         self.deconfirm_shortcut = QShortcut(QKeySequence(Qt.Key_Backspace), self.tree)
         self.deconfirm_shortcut.setContext(Qt.WidgetShortcut)
         self.deconfirm_shortcut.activated.connect(self.toggle_deconfirm_selected)
+        # L: link the selected file(s) to a different movie, in any tab.
+        self.link_shortcut = QShortcut(QKeySequence(Qt.Key_L), self.tree)
+        self.link_shortcut.setContext(Qt.WidgetShortcut)
+        self.link_shortcut.activated.connect(self._link_selected_files)
+        # F: find the selected file(s) on Letterboxd automatically, then link.
+        self.autofind_shortcut = QShortcut(QKeySequence(Qt.Key_F), self.tree)
+        self.autofind_shortcut.setContext(Qt.WidgetShortcut)
+        self.autofind_shortcut.activated.connect(self.auto_find_and_link)
         expand_button.clicked.connect(self.tree.expandAll)
         collapse_button.clicked.connect(self.tree.collapseAll)
 
@@ -990,14 +1293,30 @@ class MainWindow(QMainWindow):
         self._set_status(f"Showing {summary.movies} of {total} {scope_noun} ({summary.files} files)")
 
     def _fill_unmatched_tree(self, files):
-        """The Unmatched files tab: one flat row per file nobody has claimed."""
+        """The Unmatched files tab: one flat row per video file not yet confirmed.
+
+        The "Matched to" column shows the movie(s) the scanner currently
+        matches the file to, so a wrong match (or a deconfirmed file) is easy
+        to spot and re-link.
+        """
+        icons = {"strong": "✅", "basic": "🟡", "low": "⚠️", "deconfirmed": "🚫"}
         self.tree.setUpdatesEnabled(False)
         self.tree.clear()
-        for column, title in enumerate(("File", "", "", "Size", "Place", "", "")):
+        for column, title in enumerate(("File", "", "Matched to", "Size", "Place", "", "")):
             self.tree.headerItem().setText(column, title)
         for f in files:
-            item = QTreeWidgetItem([f.path, "", "", queries.format_size(f.size_bytes), f.place_name, ""])
+            if f.matched_to:
+                matched = f"{icons[f.best]} {f.matched_to}"
+            elif f.best == "deconfirmed":
+                matched = f"{icons['deconfirmed']} Deconfirmed"
+            else:
+                matched = ""
+            item = QTreeWidgetItem(
+                [f.path, "", matched, queries.format_size(f.size_bytes), f.place_name, ""]
+            )
             item.setToolTip(0, f.path)
+            if matched:
+                item.setToolTip(2, matched)
             item.setData(0, Qt.UserRole, f.path)                      # right-click menu
             item.setData(0, Qt.UserRole + 3, (f.path, f.size_bytes))  # linking it
             self.tree.addTopLevelItem(item)
@@ -1015,18 +1334,23 @@ class MainWindow(QMainWindow):
         for f in files:
             count, size = per_place.get(f.place_name, (0, 0))
             per_place[f.place_name] = (count + 1, size + (f.size_bytes or 0))
+        no_match = sum(1 for f in files if not f.best)
+        rejected = sum(1 for f in files if f.best == "deconfirmed")
+        matched = len(files) - no_match - rejected
         noun = "file" if len(files) == 1 else "files"
         lines = [
-            f"<b>{len(files)}</b> unmatched {noun}",
+            f"<b>{len(files)}</b> unconfirmed {noun}",
+            f"{matched} matched, {no_match} with no match, {rejected} deconfirmed",
             f"<b>{queries.format_size(total_bytes) or '0 MB'}</b>",
-            "<i>Select a file and press Space (or double-click) to link it to a movie.</i>",
+            "<i>Select a file and press Space (or double-click) to link it to a movie. "
+            "Searching a movie's name lists the files currently matched to it.</i>",
         ]
         if per_place:
             lines.append("<br><i>Per drive / share:</i>")
             for name, (count, size) in sorted(per_place.items(), key=lambda kv: -kv[1][1]):
                 lines.append(f"{name} &mdash; {count}, {queries.format_size(size) or '0 MB'}")
         self.info_label.setText("<br>".join(lines))
-        self._set_status(f"{len(files)} unmatched {noun}")
+        self._set_status(f"{len(files)} unconfirmed {noun}")
 
     def scope_key(self):
         """The key of the selected tab: 'all', 'watched', 'watchlist', 'confirmed' or 'unmatched'."""
@@ -1090,8 +1414,27 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(self.plex_action)
         self.toolbar.addAction(self.directors_action)
         self.toolbar.addSeparator()
+        self.link_action = QAction(
+            style.standardIcon(QStyle.SP_FileLinkIcon), "Link to Movie", self
+        )
+        self.link_action.setToolTip(
+            "Link the selected file(s) to a different movie (L). Works in every tab."
+        )
+        self.link_action.triggered.connect(self._link_selected_files)
+
+        self.autofind_action = QAction(
+            style.standardIcon(QStyle.SP_FileDialogContentsView), "Auto-Find", self
+        )
+        self.autofind_action.setToolTip(
+            "Auto-Find on Letterboxd & Link (F): look up the selected file(s) on "
+            "Letterboxd from their file names, check the match, and link them"
+        )
+        self.autofind_action.triggered.connect(self.auto_find_and_link)
+
         self.toolbar.addAction(self.confirm_strong_action)
         self.toolbar.addAction(self.confirm_basic_action)
+        self.toolbar.addAction(self.link_action)
+        self.toolbar.addAction(self.autofind_action)
         self.addToolBar(Qt.TopToolBarArea, self.toolbar)
 
         # The same actions in a menu, for keyboard and screen-reader users.
@@ -1099,6 +1442,10 @@ class MainWindow(QMainWindow):
         library_menu.addAction(self.rescan_action)
         library_menu.addAction(self.plex_action)
         library_menu.addAction(self.directors_action)
+        library_menu.addSeparator()
+        manual_action = QAction("&Manually Added Movies...", self)
+        manual_action.triggered.connect(self.show_manual_movies)
+        library_menu.addAction(manual_action)
 
         # No shortcut is attached to these menu items: a window-wide Space
         # would steal spaces typed in the search box (and Backspace would
@@ -1111,6 +1458,12 @@ class MainWindow(QMainWindow):
         deconfirm_action = QAction("Deconfirm / Restore Selected (Backspace)", self)
         deconfirm_action.triggered.connect(self.toggle_deconfirm_selected)
         confirm_menu.addAction(deconfirm_action)
+        link_menu_action = QAction("Link to Different Movie... (L)", self)
+        link_menu_action.triggered.connect(self._link_selected_files)
+        confirm_menu.addAction(link_menu_action)
+        autofind_menu_action = QAction("Auto-Find on Letterboxd && Link... (F)", self)
+        autofind_menu_action.triggered.connect(self.auto_find_and_link)
+        confirm_menu.addAction(autofind_menu_action)
         confirm_menu.addSeparator()
         confirm_menu.addAction(self.confirm_strong_action)
         confirm_menu.addAction(self.confirm_basic_action)
@@ -1179,7 +1532,7 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self, "Get Directors",
             f"Look up directors for {pending} movies on Letterboxd?\n\n"
-            f"One page per 5 seconds, so about {minutes} minute{'s' if minutes != 1 else ''}. "
+            f"One page per second, so about {minutes} minute{'s' if minutes != 1 else ''}. "
             "You can keep using the program, and you can cancel any time: "
             "what's fetched is saved, and the next run carries on from there.",
             QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
@@ -1219,6 +1572,7 @@ class MainWindow(QMainWindow):
         self.last_scan_seconds = seconds
         self._after_data_change()
         self._flash_status(f"Rescan finished in {seconds:.0f} seconds.")
+        self.check_merges()
 
     def _plex_done(self, summary):
         self._after_data_change()
@@ -1348,7 +1702,7 @@ class MainWindow(QMainWindow):
         if they all already are. (A confirmed file is un-confirmed first.)"""
         if self.scope_key() == "unmatched":
             self._flash_status(
-                "Unmatched files aren't matched to a movie yet, so there's nothing to deconfirm."
+                "Backspace works on a movie's files. Here, press Space to link the file to a movie."
             )
             return
         rows = self._selected_file_rows()
@@ -1393,41 +1747,280 @@ class MainWindow(QMainWindow):
         if self.scope_key() == "unmatched":
             self._link_selected_files()
 
+    def _files_for_linking(self):
+        """The selected file(s) as (path, size, current_movie_id) plus a note
+        for the picker and a hint to show if nothing is selected.
+
+        In the Unmatched files tab the selected rows are plain files
+        (current_movie_id None). In any other tab they are file rows under a
+        movie, and linking means "this isn't that movie, it's a different
+        one", so the file is marked "not this movie" for the movie it was
+        listed under.
+        """
+        if self.scope_key() == "unmatched":
+            infos = [item.data(0, Qt.UserRole + 3) for item in self.tree.selectedItems()]
+            files = [(info[0], info[1], None) for info in infos if info]
+            note = 'Any other Strong or Basic match for this file will be marked "not this movie".'
+            hint = "Select an unmatched file first."
+        else:
+            rows = self._selected_file_rows()
+            files = [(row[1], row[2], row[0]) for row in rows]
+            by_id = {movie.movie_id: movie for movie in self.results}
+            listed_under = []
+            for movie_id in dict.fromkeys(row[0] for row in rows):
+                movie = by_id.get(movie_id)
+                if movie:
+                    listed_under.append(f"{movie.title} ({movie.year})" if movie.year else movie.title)
+            note = (
+                f"Currently listed under: {', '.join(listed_under)}. It will be marked "
+                '"not this movie" there.'
+            ) if listed_under else ""
+            hint = "Select a file row first (for a movie with several files, pick the one you mean)."
+        return files, note, hint
+
     def _link_selected_files(self):
-        """Ask which movie the selected unmatched file(s) belong to, then confirm them.
+        """Ask which movie the selected file(s) belong to, then link them.
 
         Several files can be linked to the same movie in one go (a movie
         split over two files, or a movie plus its other-language copy).
         """
-        selected = [i.data(0, Qt.UserRole + 3) for i in self.tree.selectedItems()]
-        selected = [info for info in selected if info]
-        if not selected:
-            self._flash_status("Select an unmatched file first.")
+        files, note, hint = self._files_for_linking()
+        if not files:
+            self._flash_status(hint)
             return
 
-        first_path = selected[0][0]
-        if len(selected) == 1:
+        first_path = files[0][0]
+        if len(files) == 1:
             file_label = first_path
         else:
-            file_label = f"{len(selected)} files, starting with:\n{first_path}"
+            file_label = f"{len(files)} files, starting with:\n{first_path}"
         dialog = LinkMovieDialog(
-            self, file_label, queries.load_movie_choices(self.conn), queries.guess_title(first_path)
+            self, file_label, queries.load_movie_choices(self.conn),
+            queries.guess_title(first_path), note,
         )
         if dialog.exec() != QDialog.Accepted:
             return
-        chosen = dialog.selected_movie()
+        pasted_link = dialog.selected_link()
+        chosen = self._add_movie_from_link(pasted_link) if pasted_link else dialog.selected_movie()
         if chosen is None:
             return
         movie_id, title, year = chosen
 
-        items = [(movie_id, path, size) for path, size in selected]
-        ok, _ = self._write_links(lambda conn: links.confirm_files(conn, items))
+        ok, _ = self._write_links(lambda conn: links.link_files(conn, movie_id, files))
         if not ok:
             return
         self.refresh_keep_position()
-        noun = "file" if len(items) == 1 else "files"
+        noun = "file" if len(files) == 1 else "files"
         label = f"{title} ({year})" if year else title
-        self._flash_status(f"Linked {len(items)} {noun} to {label}.")
+        self._flash_status(f"Linked {len(files)} {noun} to {label}.")
+
+    def _lookup_link(self, link):
+        """FilmInfo for a pasted Letterboxd link (used by the Look up button)."""
+        return directors.lookup_film(
+            link, fetch=lambda address: directors.fetch_page_with_url(address, timeout=10)
+        )
+
+    def auto_find_and_link(self):
+        """Find each selected file's movie on Letterboxd, then link it.
+
+        For every selected file: guess the title and year from the file name,
+        search Letterboxd, and show the best match in the Add dialog with
+        every box editable (change anything that's wrong, or paste the right
+        film's link and press Look up). Add links the file; Skip moves on;
+        Stop ends the run. If the film is already in your list, the file is
+        simply linked to it, and otherwise the film is added to your
+        manually added movies.
+        """
+        files, _note, hint = self._files_for_linking()
+        if not files:
+            self._flash_status(hint)
+            return
+        if len(files) > 5:
+            answer = QMessageBox.question(
+                self, "Auto-Find on Letterboxd",
+                f"Look up {len(files)} files on Letterboxd one by one?\n\n"
+                "Each match is shown for you to check before anything is linked. "
+                "Skip a file to move on, or Stop to end.",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+            )
+            if answer != QMessageBox.Yes:
+                return
+
+        linked = skipped = 0
+        for number, (path, size, current_id) in enumerate(files, start=1):
+            title, year = queries.guess_title_year(path)
+            guess = directors.FilmInfo(title or "", year, [], "")
+            info, message = None, None
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                info = directors.find_film(
+                    title, year,
+                    fetch=lambda address: directors.fetch_page_with_url(address, timeout=10),
+                )
+            except (directors.DirectorFetchError, OSError, ValueError) as problem:
+                message = (
+                    f"Couldn't reach Letterboxd ({problem}). Filled in from the file name; "
+                    "fix the details, or paste the film's link and press Look up:"
+                )
+            finally:
+                QApplication.restoreOverrideCursor()
+
+            if info is None and message is None:
+                message = (
+                    "Couldn't find it on Letterboxd. Filled in from the file name; fix the "
+                    "details, or paste the film's link and press Look up:"
+                )
+            elif info is not None and not directors.is_confident_match(info, title, year):
+                message = "Closest match on Letterboxd, but it may be the wrong film. Check it, or fix it below:"
+            elif info is not None:
+                message = "Found on Letterboxd. Check the details, then add the movie:"
+
+            dialog = AddMovieDialog(
+                self, "", info or guess, file_label=path, position=(number, len(files)),
+                lookup=self._lookup_link, message=message, allow_skip=True,
+            )
+            result = dialog.exec()
+            if dialog.skipped:
+                skipped += 1
+                continue
+            if result != QDialog.Accepted:
+                break
+
+            add_title, add_year, add_directors, add_link = dialog.values()
+
+            def add_and_link(conn, path=path, size=size, current_id=current_id,
+                             add_title=add_title, add_year=add_year,
+                             add_directors=add_directors, add_link=add_link):
+                movie_id, _created = links.add_manual_movie(
+                    conn, add_title, add_year, add_link, add_directors
+                )
+                links.link_files(conn, movie_id, [(path, size, current_id)])
+            ok, _ = self._write_links(add_and_link)
+            if not ok:
+                break
+            linked += 1
+
+        if linked or skipped:
+            self.refresh_keep_position()
+        parts = [f"Linked {linked} {'file' if linked == 1 else 'files'} using Letterboxd."]
+        if skipped:
+            parts.append(f"Skipped {skipped}.")
+        self._flash_status(" ".join(parts))
+
+    def _add_movie_from_link(self, url):
+        """Add a movie that isn't in the Letterboxd list, from a pasted link.
+
+        Reads the page for the title, year and directors, lets you check or
+        correct them, then adds the movie (or finds it if it's already
+        there). Returns (movie_id, title, year), or None if cancelled/failed.
+        """
+        info, error = None, None
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            info = directors.lookup_film(
+                url, fetch=lambda address: directors.fetch_page_with_url(address, timeout=10)
+            )
+        except (directors.DirectorFetchError, OSError, ValueError) as problem:
+            error = str(problem)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        dialog = AddMovieDialog(self, url, info, error)
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        title, year, director_names, final_url = dialog.values()
+
+        ok, result = self._write_links(
+            lambda conn: links.add_manual_movie(conn, title, year, final_url, director_names)
+        )
+        if not ok:
+            return None
+        movie_id, created = result
+        label = f"{title} ({year})" if year else title
+        if created:
+            self._flash_status(f"Added {label} to your manually added movies.")
+        else:
+            self._flash_status(f"{label} is already in your list; linking to that one.")
+        return movie_id, title, year
+
+    def show_manual_movies(self):
+        """Library > Manually Added Movies: the list, plus merge review."""
+        ManualMoviesDialog(self).exec()
+
+    def merge_pairs(self, pairs):
+        """Merge each (manual_id, target_id): the manual movie folds into the other."""
+        def action(conn):
+            for manual_id, target_id in pairs:
+                links.merge_movies(conn, manual_id, target_id)
+        ok, _ = self._write_links(action)
+        if ok:
+            self.refresh_keep_position()
+            noun = "movie" if len(pairs) == 1 else "movies"
+            self._flash_status(f"Merged {len(pairs)} manually added {noun}.")
+
+    def remove_manual(self, movie_ids):
+        """Remove manually added movies (asks first if that would unlink files)."""
+        manual = {m.movie_id: m for m in links.list_manual_movies(self.conn)}
+        doomed = [manual[i] for i in movie_ids if i in manual and not manual[i].in_list]
+        linked_files = sum(m.files for m in doomed)
+        if doomed:
+            names = ", ".join(m.title for m in doomed[:3]) + ("..." if len(doomed) > 3 else "")
+            text = f"Delete {names} from your library?"
+            if linked_files:
+                text += f"\n\nThis also unlinks {linked_files} confirmed file(s). Files on disk are not touched."
+            answer = QMessageBox.question(
+                self, "Remove movies", text, QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel
+            )
+            if answer != QMessageBox.Yes:
+                return
+        def action(conn):
+            for movie_id in movie_ids:
+                links.remove_manual_movie(conn, movie_id)
+        ok, _ = self._write_links(action)
+        if ok:
+            self.refresh_keep_position()
+            self._flash_status("Removed from the manually added list.")
+
+    def check_merges(self):
+        """Offer to merge manual movies that now appear in the Letterboxd list.
+
+        Runs at startup and after a rescan. Saying No is remembered (it
+        won't ask again), and Library > Manually Added Movies still lists
+        every possible merge for later.
+        """
+        try:
+            found = links.find_merge_candidates(self.conn, include_declined=False)
+        except sqlite3.Error:
+            return
+        pairs = {}
+        for candidate in found:               # one target per manual movie
+            pairs.setdefault(candidate.manual_id, candidate)
+        if not pairs:
+            return
+        chosen = list(pairs.values())
+        names = "\n".join(
+            f"  \u2022 {c.manual_title} ({c.manual_year or '?'})" for c in chosen
+        )
+        many = len(chosen) > 1
+        answer = QMessageBox.question(
+            self, "Merge manually added movies?",
+            f"The following manually added {'movies are' if many else 'movie is'} now in your "
+            f"Letterboxd list:\n\n{names}\n\n"
+            f"Merge {'these entries' if many else 'this entry'}? The files and confirmations "
+            "move to the Letterboxd entry. You can review every possible merge later under "
+            "Library \u203a Manually Added Movies.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+        )
+        if answer == QMessageBox.Yes:
+            self.merge_pairs([(c.manual_id, c.target_id) for c in chosen])
+        else:
+            ok, _ = self._write_links(
+                lambda conn: links.decline_merges(conn, [c.manual_id for c in chosen])
+            )
+            if ok:
+                self._flash_status(
+                    "Not merged. Library \u203a Manually Added Movies lists every possible merge."
+                )
 
     def auto_confirm(self, level):
         """Confirm every unambiguous Strong (or Basic) match in the current list."""
@@ -1529,8 +2122,13 @@ class MainWindow(QMainWindow):
                     "Restore (remove deconfirmation)" if confirm_info[4]
                     else "Deconfirm (not this movie)"
                 )
+            autofind_action = None
             if unmatched_info:
                 link_action = menu.addAction("Link to movie...")
+                autofind_action = menu.addAction("Auto-find on Letterboxd && link...")
+            elif confirm_info:
+                link_action = menu.addAction("Link to different movie...")
+                autofind_action = menu.addAction("Auto-find on Letterboxd && link...")
             if confirm_action or link_action:
                 menu.addSeparator()
             reveal_action = menu.addAction("Open containing folder")
@@ -1543,10 +2141,13 @@ class MainWindow(QMainWindow):
                 self._set_confirmed([confirm_info], confirm=not confirm_info[3])
             elif chosen == deconfirm_action:
                 self._set_deconfirmed([confirm_info], deconfirm=not confirm_info[4])
-            elif chosen == link_action:
+            elif chosen == link_action or chosen == autofind_action:
                 if not item.isSelected():
                     self.tree.setCurrentItem(item)
-                self._link_selected_files()
+                if chosen == link_action:
+                    self._link_selected_files()
+                else:
+                    self.auto_find_and_link()
             elif chosen == reveal_action:
                 reveal_in_file_manager(file_path)
             elif chosen == copy_action:

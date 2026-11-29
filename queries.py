@@ -24,16 +24,19 @@ The Confirmed tab ignores the confidence boxes and shows only confirmed files.
 Deconfirmed files work the same way in reverse: a file you marked "not this
 movie" has the level "deconfirmed", shown only when that box is ticked (off
 by default, so rejected matches stay out of the way) and in the Deconfirmed
-tab. A movie whose only files are deconfirmed counts as "Not found", and a
-deconfirmed file never appears in the Unmatched files tab.
+tab. A movie whose only files are deconfirmed counts as "Not found". (A
+deconfirmed file does appear in the Unmatched files tab, so it can be linked
+to the right movie.)
 
 Directors: the search box matches a movie's title OR its director(s), so
 typing a director's name lists their films. (Directors are filled in by
 directors.py.)
 
-Unmatched files: video files on your drives that no movie has claimed, i.e.
-no confirmed link and no strong or basic match. fetch_unmatched() lists them
-so you can link them to a movie by hand.
+Unmatched files: every video file on your drives that you have NOT confirmed
+for a movie, whether or not the scanner matched it to something (and whether
+or not you deconfirmed it). fetch_unmatched() lists them, with the movie(s)
+each one currently matches, so you can link a file to the right movie by hand
+or fix a wrong match.
 """
 
 import re
@@ -103,14 +106,20 @@ class MovieEntry:
     last_logged: str | None = None               # latest log date
     watchlist_added: str | None = None           # date added to the watchlist
     directors: str | None = None                 # "A, B" (see directors.py)
+    manual: bool = False                         # added by hand, not from your export
 
 
 @dataclass
 class UnmatchedFile:
-    """A video file on disk that no movie has claimed."""
+    """A video file on disk that you haven't confirmed for any movie."""
     path: str
     size_bytes: int | None
     place_name: str
+    # The strongest match the scanner currently has for it: 'strong', 'basic'
+    # or 'low'; 'deconfirmed' if you rejected every match; '' if no movie
+    # matches it at all.
+    best: str = ""
+    matched_to: str = ""  # "Title (Year), Title (Year) +2 more", for display
 
 
 @dataclass
@@ -119,7 +128,7 @@ class MovieChoice:
     movie_id: int
     title: str
     year: int | None
-    folded: str  # _fold(title), worked out once so typing stays fast
+    folded: str  # _search_key(title), worked out once so typing stays fast
 
 
 @dataclass
@@ -177,6 +186,8 @@ def describe_logs(movie):
             lines.append("  " + " \u00b7 ".join(parts))
     if movie.watchlist_added:
         lines.append(f"On watchlist since {movie.watchlist_added}")
+    if movie.manual and not movie.logs and not movie.watchlist_added:
+        lines.append("Added manually (not in your Letterboxd export)")
     return "\n".join(lines)
 
 
@@ -201,6 +212,31 @@ def _fold(text):
     decomposed = unicodedata.normalize("NFKD", text)
     without_accents = "".join(c for c in decomposed if not unicodedata.combining(c))
     return re.sub(r"[\W_]+", " ", without_accents).casefold().strip()
+
+
+def _search_key(text):
+    """Like _fold, but also findable without the gaps in spelled-out initials.
+
+    "S.L.U.G.Z." folds to "s l u g z", which typing "slugz" would never find.
+    So when a title has two or more single letters in a row, the key also
+    contains the joined form: "s l u g z slugz". Likewise "M*A*S*H" -> "mash",
+    "E.T." -> "et", "J.J. Abrams" -> "jj abrams". Titles without such runs
+    are unchanged, so ordinary words never match across word boundaries.
+    """
+    folded = _fold(text)
+    joined = []
+    run = []
+    for word in folded.split() + [""]:
+        if len(word) == 1:
+            run.append(word)
+            continue
+        if run:
+            joined.append("".join(run) if len(run) > 1 else run[0])
+            run = []
+        if word:
+            joined.append(word)
+    joined_text = " ".join(joined)
+    return folded if joined_text == folded else f"{folded} {joined_text}"
 
 
 def _norm_path(path):
@@ -235,6 +271,13 @@ def _load_confirmed(conn):
     }
 
 
+def _load_manual_ids(conn):
+    """Ids of the movies you added by hand (see links.py)."""
+    if not _table_exists(conn, "manual_movies"):
+        return set()
+    return {row[0] for row in conn.execute("SELECT movie_id FROM manual_movies")}
+
+
 def _load_deconfirmed(conn):
     """Every deconfirmed file as a set of (movie_id, lowercase name, size)."""
     if not _table_exists(conn, "deconfirmed_links"):
@@ -259,6 +302,24 @@ def guess_title(path):
     found = _TITLE_END.search(stem)
     base = stem[: found.start()] if found and found.start() > 0 else stem
     return re.sub(r"[._]+", " ", base).strip()
+
+
+_YEAR_TOKEN = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+
+
+def guess_title_year(path):
+    """Best guess at (title, year) from a file's name; either can be None.
+
+    Uses the LAST year-like number in the name, so "Blade.Runner.2049.2017.1080p"
+    gives ("Blade Runner 2049", 2017) and "2001 A Space Odyssey (1968)" gives
+    ("2001 A Space Odyssey", 1968). With no year, falls back to guess_title().
+    """
+    stem = PureWindowsPath(path).stem
+    for found in reversed(list(_YEAR_TOKEN.finditer(stem))):
+        base = re.sub(r"[\s._(\[-]+$", "", stem[: found.start()])
+        if base:
+            return re.sub(r"[._]+", " ", base).strip(), int(found.group(0))
+    return guess_title(path) or None, None
 
 
 def _placeholders(values):
@@ -356,6 +417,7 @@ def fetch_results(
     confirmed_movie_ids = {movie_id for movie_id, _, _ in confirmed}
     deconfirmed = _load_deconfirmed(conn)
     deconfirmed_movie_ids = {movie_id for movie_id, _, _ in deconfirmed}
+    manual_ids = _load_manual_ids(conn)
 
     # The Confirmed and Deconfirmed tabs show only those files, whatever the
     # confidence boxes say.
@@ -369,7 +431,7 @@ def fetch_results(
     logs_by_movie = _load_logs(conn)
     movies = {}
     for movie_id, title, year, url, watchlist_added, directors in _load_movie_rows(conn):
-        if not needle or needle in _fold(title) or (directors and needle in _fold(directors)):
+        if not needle or needle in _search_key(title) or (directors and needle in _search_key(directors)):
             logs = logs_by_movie.get(movie_id, [])
             dated = [log.logged_date for log in logs if log.logged_date]
             # A film with no logs falls back to the date it joined the watchlist.
@@ -392,6 +454,7 @@ def fetch_results(
                 movie_id, title, year,
                 letterboxd_url=url, logs=logs, first_logged=first, last_logged=last,
                 watchlist_added=watchlist_added, directors=directors,
+                manual=movie_id in manual_ids,
             )
 
     excluded = [_norm_path(folder) for folder in excluded_folders]
@@ -503,29 +566,34 @@ def has_file_catalog(conn):
 
 
 def fetch_unmatched(conn, search, local_place_ids, excluded_folders):
-    """Video files on the ticked drives that no movie has claimed.
+    """Video files on the ticked drives that you haven't confirmed for a movie.
 
-    "Claimed" means: confirmed or deconfirmed by you, or found as a strong or
-    basic match for some movie. (Low matches don't count: short titles produce piles of
-    junk low matches, and a file only matched that way is effectively
-    unmatched.) The search text narrows by path.
+    That is everything except confirmed files: files no movie matched, files
+    matched at any confidence, and files you deconfirmed. Each result says
+    which movie(s) it currently matches, so a wrong match can be spotted and
+    re-linked. The search text narrows by path OR by the title of a movie the
+    file currently matches (searching a movie's name lists the files wrongly
+    attached to it).
     """
     if not has_file_catalog(conn) or not local_place_ids:
         return []
 
     needle = _fold(search)
     excluded = [_norm_path(folder) for folder in excluded_folders]
-    claimed_paths = {
-        path.casefold()
-        for (path,) in conn.execute(
-            "SELECT path FROM locations WHERE confidence IN ('strong', 'basic')"
-        )
+    confirmed_files = {(name, size) for _, name, size in _load_confirmed(conn)}
+    deconfirmed = _load_deconfirmed(conn)
+    titles = {
+        movie_id: (f"{title} ({year})" if year else title)
+        for movie_id, title, year in conn.execute("SELECT id, title, year FROM movies")
     }
-    # Files you confirmed, or deconfirmed (rejected) for any movie, are
-    # settled: they don't belong in a list of files still needing a home.
-    decided_files = {
-        (name, size) for _, name, size in (_load_confirmed(conn) | _load_deconfirmed(conn))
-    }
+
+    # path -> [(movie_id, confidence)] for every file the scanner matched.
+    rank = {"strong": 0, "basic": 1, "low": 2}
+    matches = defaultdict(list)
+    for movie_id, path, size, confidence in conn.execute(
+        "SELECT movie_id, path, size_bytes, confidence FROM locations"
+    ):
+        matches[path.casefold()].append((movie_id, confidence, size))
 
     sql = (
         "SELECT d.path, d.size_bytes, p.name "
@@ -535,43 +603,60 @@ def fetch_unmatched(conn, search, local_place_ids, excluded_folders):
     )
     results = []
     for path, size, place_name in conn.execute(sql, list(local_place_ids)):
-        if path.casefold() in claimed_paths or _identity(path, size) in decided_files:
+        name, _ = _identity(path, size)
+        if (name, size) in confirmed_files or _is_excluded(path, excluded):
             continue
-        if _is_excluded(path, excluded):
-            continue
-        if needle and needle not in _fold(path):
-            continue
-        results.append(UnmatchedFile(path, size, place_name))
+
+        live = []       # (rank, title) for matches you haven't rejected
+        rejected = False
+        for movie_id, confidence, match_size in matches.get(path.casefold(), []):
+            if (movie_id, name, match_size) in deconfirmed:
+                rejected = True
+            else:
+                live.append((rank.get(confidence, 3), titles.get(movie_id, "?"), confidence))
+        live.sort()
+
+        best = live[0][2] if live else ("deconfirmed" if rejected else "")
+        shown = [title for _, title, _ in live[:3]]
+        matched_to = ", ".join(shown) + (f" +{len(live) - 3} more" if len(live) > 3 else "")
+
+        if needle:
+            haystack = _fold(path) + " " + " ".join(_search_key(title) for _, title, _ in live)
+            if needle not in haystack:
+                continue
+        results.append(UnmatchedFile(path, size, place_name, best, matched_to))
     return results
 
 
 def load_movie_choices(conn):
     """Every movie, ready for the "link to a movie" picker (sorted by title)."""
     choices = [
-        MovieChoice(movie_id, title, year, _fold(title))
+        MovieChoice(movie_id, title, year, _search_key(title))
         for movie_id, title, year in conn.execute("SELECT id, title, year FROM movies")
     ]
     choices.sort(key=lambda c: (c.title.casefold(), c.year or 0))
     return choices
 
 
-def filter_choices(choices, text, limit=200):
+def filter_choices(choices, text, limit=None):
     """Movies whose title contains every word typed (any order, no accents).
 
     Titles that START with the first word typed come first. If no title
     contains every word (the box is often pre-filled from a messy filename,
     "Foreign Amelie 2001"), it falls back to titles containing SOME of the
-    words, best match first, ignoring words under 3 letters.
+    words, best match first, ignoring words under 3 letters. All matches
+    are returned unless `limit` is given.
     """
     words = _fold(text).split()
     matches = [c for c in choices if all(word in c.folded for word in words)]
     if matches:
         if words:
             matches.sort(key=lambda c: not c.folded.startswith(words[0]))  # stable
-        return matches[:limit]
+        return matches[:limit] if limit else matches
 
     useful = [word for word in words if len(word) >= 3]
     scored = [(sum(word in c.folded for word in useful), c) for c in choices]
     scored = [(score, c) for score, c in scored if score]
     scored.sort(key=lambda pair: -pair[0])  # stable: ties stay alphabetical
-    return [c for _, c in scored][:limit]
+    ranked = [c for _, c in scored]
+    return ranked[:limit] if limit else ranked

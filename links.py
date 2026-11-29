@@ -26,14 +26,31 @@ Tables created here (safe to run repeatedly):
 A file is identified by (filename, size), not by its full path. That means
 the same file copied to two drives counts as confirmed in both places.
 
+  manual_movies    movies you added yourself from a Letterboxd link, because
+                   they aren't in your Letterboxd export. They are ordinary
+                   rows in `movies` (so files, confirmations and the filters
+                   all work on them); this table just remembers that you added
+                   them, so they can be listed, removed, or merged into the
+                   real entry once you log the film on Letterboxd.
+
 This file also adds two columns to `movies` for the director lookup
 (directors.py): `directors` and `directors_checked`.
+
+Merging: if you add a film by hand and later log it on Letterboxd, the next
+database.py run usually fixes it by itself. A manual movie has the same
+(title, year) as the exported one, so the export fills in the existing row
+and nothing is duplicated. When the title or year differs slightly, the two
+rows stay separate; find_merge_candidates() spots them and merge_movies()
+folds the manual one into the Letterboxd one, carrying its files and
+confirmations across.
 
 Everything that WRITES for the UI goes through this file, so app.py can keep
 its main database connection read-only.
 """
 
+import re
 import sqlite3
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
@@ -67,6 +84,14 @@ CREATE TABLE IF NOT EXISTS deconfirmed_links (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_deconfirmed_identity
     ON deconfirmed_links (movie_id, filename COLLATE NOCASE, IFNULL(size_bytes, -1));
+
+CREATE TABLE IF NOT EXISTS manual_movies (
+    movie_id       INTEGER PRIMARY KEY REFERENCES movies(id),
+    letterboxd_url TEXT,
+    slug           TEXT,                       -- the film's name in its Letterboxd URL
+    added_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    merge_declined INTEGER NOT NULL DEFAULT 0  -- 1 = you said No to merging it
+);
 
 CREATE TABLE IF NOT EXISTS disk_files (
     path       TEXT PRIMARY KEY,
@@ -194,6 +219,36 @@ def deconfirm_files(conn, items):
     return added
 
 
+def link_files(conn, movie_id, files):
+    """Link files to `movie_id`, fixing wrong matches along the way.
+
+    `files` is a list of (path, size_bytes, current_movie_id), where
+    current_movie_id is the movie the file was listed under (or None, as in
+    the Unmatched files tab). Each file is confirmed for `movie_id`, and
+    marked "not this movie" for every OTHER movie it currently matches at
+    strong or basic confidence plus the one it was listed under, so the
+    wrong match doesn't linger. Returns how many files were newly confirmed.
+    """
+    rivals_by_file = defaultdict(set)  # (lowercase name, size) -> movie ids
+    for other_id, path, size in conn.execute(
+        "SELECT movie_id, path, size_bytes FROM locations WHERE confidence IN ('strong', 'basic')"
+    ):
+        rivals_by_file[(filename_of(path).casefold(), size)].add(other_id)
+
+    rejected = []
+    confirmed = []
+    for path, size, current_id in files:
+        rivals = set(rivals_by_file.get((filename_of(path).casefold(), size), ()))
+        if current_id is not None:
+            rivals.add(current_id)
+        rivals.discard(movie_id)
+        rejected += [(rival, path, size) for rival in sorted(rivals)]
+        confirmed.append((movie_id, path, size))
+
+    deconfirm_files(conn, rejected)
+    return confirm_files(conn, confirmed)
+
+
 def undeconfirm_files(conn, items):
     """Take back a deconfirmation: the file returns to its scanned confidence.
 
@@ -303,3 +358,231 @@ def plan_auto_confirm(conn, results, level):
         else:
             plan.items.append((movie.movie_id, candidates[0].path, candidates[0].size_bytes))
     return plan
+
+
+# ----------------------------------------------------------------------
+# Manually added movies
+# ----------------------------------------------------------------------
+_FILM_SLUG = re.compile(r"letterboxd\.com/(?:[^/?#]+/)?film/([^/?#]+)", re.IGNORECASE)
+_LETTERBOXD_LINK = re.compile(r"^\s*(?:https?://)?(?:www\.)?(?:letterboxd\.com/|boxd\.it/)\S+\s*$", re.IGNORECASE)
+
+
+def film_slug(url):
+    """The film's name in a Letterboxd URL ('heat-1995'), or None.
+
+    Works for letterboxd.com/film/heat-1995/ and for diary-entry links like
+    letterboxd.com/someone/film/heat-1995/1/. Short boxd.it links don't
+    contain it; directors.lookup_film() follows them to the full address.
+    """
+    found = _FILM_SLUG.search(url or "")
+    return found.group(1).lower() if found else None
+
+
+def looks_like_letterboxd_link(text):
+    """True if `text` is (only) a letterboxd.com or boxd.it link."""
+    return bool(_LETTERBOXD_LINK.match(text or ""))
+
+
+def title_key(title):
+    """A title with case, accents and punctuation removed, for spotting duplicates."""
+    plain = "".join(
+        c for c in unicodedata.normalize("NFKD", title or "") if not unicodedata.combining(c)
+    )
+    return re.sub(r"[\W_]+", " ", plain).casefold().strip()
+
+
+def _in_letterboxd_list(conn, movie_id):
+    """True if the movie has come from your Letterboxd export (logs, watchlist or a source)."""
+    row = conn.execute(
+        "SELECT (SELECT COUNT(*) FROM watch_logs WHERE movie_id = m.id) > 0 "
+        "OR m.watchlist_added IS NOT NULL OR m.source IS NOT NULL FROM movies m WHERE m.id = ?",
+        (movie_id,),
+    ).fetchone()
+    return bool(row and row[0])
+
+
+def add_manual_movie(conn, title, year, url, directors=None):
+    """Add a movie that isn't in your Letterboxd export.
+
+    Returns (movie_id, created). `created` is False when the movie was
+    already in your list (same title and year, or the same Letterboxd
+    film), in which case nothing new is added and you just get its id.
+    """
+    year = year or None
+    existing = conn.execute(
+        "SELECT id FROM movies WHERE title = ? AND IFNULL(year, 0) = IFNULL(?, 0)", (title, year)
+    ).fetchone()
+    if existing:
+        return existing[0], False
+
+    slug = film_slug(url)
+    if slug:
+        same_film = conn.execute(
+            "SELECT movie_id FROM manual_movies WHERE slug = ?", (slug,)
+        ).fetchone()
+        if same_film:
+            return same_film[0], False
+
+    cursor = conn.execute(
+        "INSERT INTO movies (title, year, letterboxd_url, directors, directors_checked) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (title, year, url or None, directors or None,
+         conn.execute("SELECT datetime('now')").fetchone()[0] if directors else None),
+    )
+    conn.execute(
+        "INSERT INTO manual_movies (movie_id, letterboxd_url, slug) VALUES (?, ?, ?)",
+        (cursor.lastrowid, url or None, slug),
+    )
+    return cursor.lastrowid, True
+
+
+@dataclass
+class ManualMovie:
+    movie_id: int
+    title: str
+    year: int | None
+    directors: str | None
+    url: str | None
+    in_list: bool    # True once your Letterboxd export has filled it in
+    files: int       # confirmed files attached to it
+
+
+def list_manual_movies(conn):
+    """Every manually added movie, newest first."""
+    rows = conn.execute(
+        "SELECT m.id, m.title, m.year, m.directors, mm.letterboxd_url "
+        "FROM manual_movies mm JOIN movies m ON m.id = mm.movie_id "
+        "ORDER BY mm.added_at DESC, m.title"
+    ).fetchall()
+    result = []
+    for movie_id, title, year, directors, url in rows:
+        files = conn.execute(
+            "SELECT COUNT(*) FROM confirmed_links WHERE movie_id = ?", (movie_id,)
+        ).fetchone()[0]
+        result.append(ManualMovie(
+            movie_id, title, year, directors, url, _in_letterboxd_list(conn, movie_id), files
+        ))
+    return result
+
+
+@dataclass
+class MergeCandidate:
+    manual_id: int
+    manual_title: str
+    manual_year: int | None
+    target_id: int
+    target_title: str
+    target_year: int | None
+    declined: bool  # you already answered No to merging this one
+
+
+def find_merge_candidates(conn, include_declined=True):
+    """Manual movies that look like a film now in your Letterboxd list.
+
+    A candidate is a Letterboxd-list movie (one with logs, a watchlist date
+    or a source) whose title matches (ignoring case, accents and
+    punctuation) and whose year is within one year of the manual movie's,
+    or the same Letterboxd film (slug). Manual movies that your export has
+    already filled in are not candidates: they were merged automatically.
+    """
+    manual = conn.execute(
+        "SELECT m.id, m.title, m.year, mm.slug, mm.merge_declined "
+        "FROM manual_movies mm JOIN movies m ON m.id = mm.movie_id"
+    ).fetchall()
+    listed = conn.execute(
+        "SELECT m.id, m.title, m.year, m.letterboxd_url FROM movies m "
+        "WHERE m.id NOT IN (SELECT movie_id FROM manual_movies) "
+        "AND (m.watchlist_added IS NOT NULL OR m.source IS NOT NULL "
+        "     OR EXISTS (SELECT 1 FROM watch_logs w WHERE w.movie_id = m.id))"
+    ).fetchall()
+
+    candidates = []
+    for movie_id, title, year, slug, declined in manual:
+        if _in_letterboxd_list(conn, movie_id):
+            continue  # already filled in by the export
+        if declined and not include_declined:
+            continue
+        key = title_key(title)
+        for other_id, other_title, other_year, other_url in listed:
+            same_title = title_key(other_title) == key and (
+                year is None or other_year is None or abs(year - other_year) <= 1
+            )
+            same_film = bool(slug) and film_slug(other_url) == slug
+            if same_title or same_film:
+                candidates.append(MergeCandidate(
+                    movie_id, title, year, other_id, other_title, other_year, bool(declined)
+                ))
+    return candidates
+
+
+def decline_merges(conn, manual_ids):
+    """Remember that you said No to merging these manual movies."""
+    for movie_id in manual_ids:
+        conn.execute("UPDATE manual_movies SET merge_declined = 1 WHERE movie_id = ?", (movie_id,))
+
+
+def _table_exists(conn, name):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def merge_movies(conn, manual_id, target_id):
+    """Fold a manual movie into the Letterboxd-list movie it duplicates.
+
+    The manual movie's files, confirmations and deconfirmations move to
+    `target_id`, its directors are copied over if the target has none, and
+    the manual movie is deleted. Nothing on disk is touched.
+    """
+    if manual_id == target_id:
+        return
+    for table in ("confirmed_links", "deconfirmed_links"):
+        # OR IGNORE: if the target already has the same file decision, keep it.
+        conn.execute(f"UPDATE OR IGNORE {table} SET movie_id = ? WHERE movie_id = ?", (target_id, manual_id))
+        conn.execute(f"DELETE FROM {table} WHERE movie_id = ?", (manual_id,))
+    # A file can't be both confirmed and deconfirmed for one movie.
+    conn.execute(
+        "DELETE FROM deconfirmed_links WHERE movie_id = ? AND EXISTS ("
+        "  SELECT 1 FROM confirmed_links c WHERE c.movie_id = deconfirmed_links.movie_id "
+        "  AND c.filename = deconfirmed_links.filename COLLATE NOCASE "
+        "  AND IFNULL(c.size_bytes, -1) = IFNULL(deconfirmed_links.size_bytes, -1))",
+        (target_id,),
+    )
+    conn.execute("UPDATE locations SET movie_id = ? WHERE movie_id = ?", (target_id, manual_id))
+    if _table_exists(conn, "remote_availability"):
+        conn.execute(
+            "UPDATE OR IGNORE remote_availability SET movie_id = ? WHERE movie_id = ?",
+            (target_id, manual_id),
+        )
+        conn.execute("DELETE FROM remote_availability WHERE movie_id = ?", (manual_id,))
+    conn.execute(
+        "UPDATE movies SET directors = (SELECT directors FROM movies WHERE id = ?), "
+        "directors_checked = (SELECT directors_checked FROM movies WHERE id = ?) "
+        "WHERE id = ? AND directors IS NULL",
+        (manual_id, manual_id, target_id),
+    )
+    conn.execute("DELETE FROM manual_movies WHERE movie_id = ?", (manual_id,))
+    conn.execute("DELETE FROM watch_logs WHERE movie_id = ?", (manual_id,))
+    conn.execute("DELETE FROM movies WHERE id = ?", (manual_id,))
+
+
+def remove_manual_movie(conn, movie_id):
+    """Take a movie off the manually-added list.
+
+    If your Letterboxd export has already filled it in, it's a normal movie
+    now, so only the "added manually" note is removed. Otherwise the movie
+    itself is deleted along with its file links (files on disk are never
+    touched). Returns how many confirmed files were unlinked.
+    """
+    if _in_letterboxd_list(conn, movie_id):
+        conn.execute("DELETE FROM manual_movies WHERE movie_id = ?", (movie_id,))
+        return 0
+    files = conn.execute(
+        "SELECT COUNT(*) FROM confirmed_links WHERE movie_id = ?", (movie_id,)
+    ).fetchone()[0]
+    for table in ("confirmed_links", "deconfirmed_links", "locations", "manual_movies"):
+        conn.execute(f"DELETE FROM {table} WHERE movie_id = ?", (movie_id,))
+    if _table_exists(conn, "remote_availability"):
+        conn.execute("DELETE FROM remote_availability WHERE movie_id = ?", (movie_id,))
+    conn.execute("DELETE FROM movies WHERE id = ?", (movie_id,))
+    return files
