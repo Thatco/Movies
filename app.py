@@ -435,12 +435,14 @@ class AddMovieDialog(QDialog):
       message     replaces the default instruction text
       allow_skip  adds a Skip button (check `skipped` afterwards); Cancel
                   then reads "Stop" and ends the whole run
+      window_title / ok_text  let the same form serve as "Edit movie"
     """
 
     def __init__(self, parent, url, info, error=None, file_label="", position=None,
-                 lookup=None, message=None, allow_skip=False):
+                 lookup=None, message=None, allow_skip=False,
+                 window_title="Add a movie from Letterboxd", ok_text="Add movie"):
         super().__init__(parent)
-        title_text = "Add a movie from Letterboxd"
+        title_text = window_title
         if position:
             title_text += f" ({position[0]} of {position[1]})"
         self.setWindowTitle(title_text)
@@ -483,7 +485,7 @@ class AddMovieDialog(QDialog):
         form.addRow("Link", link_row)
 
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.buttons.button(QDialogButtonBox.Ok).setText("Add movie")
+        self.buttons.button(QDialogButtonBox.Ok).setText(ok_text)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         self.skip_button = None
@@ -541,9 +543,9 @@ class AddMovieDialog(QDialog):
     def accept(self):
         year = self.year_edit.text().strip()
         if not self.title_edit.text().strip():
-            QMessageBox.warning(self, "Add a movie", "Please enter the movie's title.")
+            QMessageBox.warning(self, self.windowTitle(), "Please enter the movie's title.")
         elif year and not (year.isdigit() and 1870 <= int(year) <= 2200):
-            QMessageBox.warning(self, "Add a movie", "The year should be four digits, like 1986 (or empty).")
+            QMessageBox.warning(self, self.windowTitle(), "The year should be four digits, like 1986 (or empty).")
         else:
             super().accept()
 
@@ -576,6 +578,11 @@ class ManualMoviesDialog(QDialog):
         self.movies.setRootIsDecorated(False)
         self.movies.setSelectionMode(QTreeWidget.ExtendedSelection)
         self.movies.header().setSectionResizeMode(QHeaderView.Interactive)
+        self.movies.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.movies.customContextMenuRequested.connect(self._show_movie_menu)
+        self.movies.itemSelectionChanged.connect(self._update_edit_button)
+        self.edit_button = QPushButton("Edit...")
+        self.edit_button.clicked.connect(self._edit_selected)
         self.remove_button = QPushButton("Remove selected")
         self.remove_button.setToolTip(
             "Removes it from this list. If it isn't in your Letterboxd list yet, "
@@ -593,6 +600,7 @@ class ManualMoviesDialog(QDialog):
         close.clicked.connect(self.accept)
 
         top_buttons = QHBoxLayout()
+        top_buttons.addWidget(self.edit_button)
         top_buttons.addWidget(self.remove_button)
         top_buttons.addStretch(1)
         merge_buttons = QHBoxLayout()
@@ -634,6 +642,7 @@ class ManualMoviesDialog(QDialog):
                 str(movie.files) if movie.files else "", status,
             ])
             item.setData(0, Qt.UserRole, movie.movie_id)
+            item.setData(0, Qt.UserRole + 1, movie)  # full details, for Edit
             self.movies.addTopLevelItem(item)
         for column, width in enumerate((230, 55, 150, 45, 220)):
             self.movies.setColumnWidth(column, width)
@@ -653,6 +662,48 @@ class ManualMoviesDialog(QDialog):
         self.merge_button.setEnabled(has_merges)
         self.merge_all_button.setEnabled(has_merges)
         self.remove_button.setEnabled(bool(manual))
+        self._update_edit_button()
+
+    def _editable_selection(self):
+        """The selected movie's details if exactly one editable movie is
+        selected, else (None, reason it can't be edited)."""
+        items = self.movies.selectedItems()
+        if len(items) != 1:
+            return None, "Select one movie to edit."
+        movie = items[0].data(0, Qt.UserRole + 1)
+        if movie.in_list:
+            # Your Letterboxd export now owns its title and year; editing
+            # them here would just create a duplicate on the next import.
+            return None, "This movie is now in your Letterboxd list, so its details come from there."
+        return movie, ""
+
+    def _update_edit_button(self):
+        movie, reason = self._editable_selection()
+        self.edit_button.setEnabled(movie is not None)
+        self.edit_button.setToolTip("Change the title, year, director(s) or link" if movie else reason)
+
+    def _edit_selected(self):
+        movie, _reason = self._editable_selection()
+        if movie and self.window_.edit_manual(movie):
+            self.reload()
+
+    def _show_movie_menu(self, position):
+        item = self.movies.itemAt(position)
+        if item is None:
+            return
+        if not item.isSelected():
+            self.movies.setCurrentItem(item)  # right-click outside the selection picks just that row
+        menu = QMenu(self)
+        edit_action = menu.addAction("Edit...")
+        movie, reason = self._editable_selection()
+        edit_action.setEnabled(movie is not None)
+        edit_action.setToolTip(reason)
+        remove_action = menu.addAction("Remove")
+        chosen = menu.exec(self.movies.viewport().mapToGlobal(position))
+        if chosen == edit_action:
+            self._edit_selected()
+        elif chosen == remove_action:
+            self._remove_selected()
 
     def _merge(self, selected_only):
         items = self.merges.selectedItems() if selected_only else [
@@ -1692,6 +1743,11 @@ class MainWindow(QMainWindow):
                 "Select a file row first (for a movie with several files, pick the one you mean)."
             )
             return
+        self._toggle_confirm(rows)
+
+    def _toggle_confirm(self, rows):
+        """Un-confirm `rows` if they all already are; otherwise confirm the
+        ones that aren't. Shared by Space and the right-click menu."""
         if all(row[3] for row in rows):
             self._set_confirmed(rows, confirm=False)
         else:
@@ -1711,6 +1767,11 @@ class MainWindow(QMainWindow):
                 "Select a file row first (for a movie with several files, pick the one you mean)."
             )
             return
+        self._toggle_deconfirm(rows)
+
+    def _toggle_deconfirm(self, rows):
+        """Restore `rows` if they are all deconfirmed; otherwise deconfirm the
+        ones that aren't. Shared by Backspace and the right-click menu."""
         if all(row[4] for row in rows):
             self._set_deconfirmed(rows, deconfirm=False)
         else:
@@ -1947,6 +2008,45 @@ class MainWindow(QMainWindow):
         """Library > Manually Added Movies: the list, plus merge review."""
         ManualMoviesDialog(self).exec()
 
+    def edit_manual(self, movie):
+        """Edit a manually added movie (a links.ManualMovie). Returns True if saved.
+
+        Uses the same form as adding one, pre-filled, with Look up available
+        to re-read the details from a corrected link.
+        """
+        info = directors.FilmInfo(
+            movie.title, movie.year,
+            [name.strip() for name in (movie.directors or "").split(",") if name.strip()],
+            movie.url or "",
+        )
+        dialog = AddMovieDialog(
+            self, movie.url or "", info, lookup=self._lookup_link,
+            message="Correct the details, then save:",
+            window_title="Edit movie", ok_text="Save",
+        )
+        while dialog.exec() == QDialog.Accepted:
+            title, year, director_names, url = dialog.values()
+            try:
+                ok, _ = self._write_links(
+                    lambda conn: links.update_manual_movie(
+                        conn, movie.movie_id, title, year, url, director_names
+                    )
+                )
+            except ValueError as clash:
+                # Another movie already has that title and year: say so and
+                # leave the form open so it can be fixed.
+                QMessageBox.warning(
+                    dialog, "Edit movie",
+                    f"{clash}\n\nIf they're the same film, use Merge instead.",
+                )
+                continue
+            if not ok:
+                return False
+            self.refresh_keep_position()
+            self._flash_status(f"Saved changes to {f'{title} ({year})' if year else title}.")
+            return True
+        return False
+
     def merge_pairs(self, pairs):
         """Merge each (manual_id, target_id): the manual movie folds into the other."""
         def action(conn):
@@ -2114,13 +2214,23 @@ class MainWindow(QMainWindow):
             confirm_info = item.data(0, Qt.UserRole + 2)
             unmatched_info = item.data(0, Qt.UserRole + 3)  # (path, size), Unmatched tab only
             confirm_action = deconfirm_action = link_action = None
+            # Right-clicking inside a multi-row selection acts on the whole
+            # selection (like Space/Backspace); right-clicking outside it acts
+            # on just the clicked file.
+            target_rows = []
             if confirm_info:
+                target_rows = self._selected_file_rows() if item.isSelected() else []
+                if confirm_info not in target_rows:
+                    target_rows = [confirm_info]
+                count = len(target_rows)
+                files = "this file" if count == 1 else f"{count} files"
                 confirm_action = menu.addAction(
-                    "Remove confirmation" if confirm_info[3] else "Confirm this file"
+                    f"Remove confirmation from {files}" if all(r[3] for r in target_rows)
+                    else f"Confirm {files}"
                 )
                 deconfirm_action = menu.addAction(
-                    "Restore (remove deconfirmation)" if confirm_info[4]
-                    else "Deconfirm (not this movie)"
+                    f"Restore {files} (remove deconfirmation)" if all(r[4] for r in target_rows)
+                    else f"Deconfirm {files} (not this movie)"
                 )
             autofind_action = None
             if unmatched_info:
@@ -2138,9 +2248,9 @@ class MainWindow(QMainWindow):
             if chosen is None:
                 return
             if chosen == confirm_action:
-                self._set_confirmed([confirm_info], confirm=not confirm_info[3])
+                self._toggle_confirm(target_rows)
             elif chosen == deconfirm_action:
-                self._set_deconfirmed([confirm_info], deconfirm=not confirm_info[4])
+                self._toggle_deconfirm(target_rows)
             elif chosen == link_action or chosen == autofind_action:
                 if not item.isSelected():
                     self.tree.setCurrentItem(item)

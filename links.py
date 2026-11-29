@@ -436,6 +436,43 @@ def add_manual_movie(conn, title, year, url, directors=None):
     return cursor.lastrowid, True
 
 
+def update_manual_movie(conn, movie_id, title, year, url, directors=None):
+    """Correct a manually added movie's title, year, link or directors.
+
+    Raises ValueError if another movie already has that title and year
+    (they'd be duplicates: merge them instead). If the edit changes what the
+    movie is (title, year or Letterboxd film), an earlier "No" to merging is
+    forgotten, so a merge that now fits gets offered again.
+    """
+    year = year or None
+    clash = conn.execute(
+        "SELECT title, year FROM movies WHERE title = ? AND IFNULL(year, 0) = IFNULL(?, 0) AND id != ?",
+        (title, year, movie_id),
+    ).fetchone()
+    if clash:
+        label = f"{clash[0]} ({clash[1]})" if clash[1] else clash[0]
+        raise ValueError(f"{label} is already in your library.")
+
+    old = conn.execute(
+        "SELECT m.title, m.year, mm.slug FROM movies m "
+        "JOIN manual_movies mm ON mm.movie_id = m.id WHERE m.id = ?",
+        (movie_id,),
+    ).fetchone()
+    slug = film_slug(url)
+    conn.execute(
+        "UPDATE movies SET title = ?, year = ?, letterboxd_url = ?, directors = ?, "
+        "directors_checked = CASE WHEN ? IS NULL THEN NULL ELSE datetime('now') END "
+        "WHERE id = ?",
+        (title, year, url or None, directors or None, directors or None, movie_id),
+    )
+    changed_identity = old is not None and (old[0], old[1], old[2]) != (title, year, slug)
+    conn.execute(
+        "UPDATE manual_movies SET letterboxd_url = ?, slug = ?, "
+        "merge_declined = CASE WHEN ? THEN 0 ELSE merge_declined END WHERE movie_id = ?",
+        (url or None, slug, changed_identity, movie_id),
+    )
+
+
 @dataclass
 class ManualMovie:
     movie_id: int

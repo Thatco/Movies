@@ -5,7 +5,8 @@ Python port of API_call.ps1: asks each friend's Plex server which movies
 it has. For every server in config.json's "friend_server_names" it:
 
   1. Asks plex.tv for your account's servers and finds the named one.
-  2. Picks a direct (non-relay, non-local) connection, falling back to any.
+  2. Tries its connections (direct first, then relay, then local) until
+     one answers.
   3. Finds the server's movie library (asking you once if there are
      several, then remembering the answer in library_defaults.json).
   4. Downloads the movie list and saves it to a per-server cache file.
@@ -26,9 +27,10 @@ import requests
 from config import HERE, load_config
 
 REQUEST_TIMEOUT = 30  # seconds to wait before giving up on a server
+CONNECT_TIMEOUT = 10  # shorter wait per address while finding one that answers
 
 
-def _get_json(url, token, client_id, params=None):
+def _get_json(url, token, client_id, params=None, timeout=REQUEST_TIMEOUT):
     """GET a URL and return the parsed JSON.
 
     The token goes in a header rather than in the URL. That matters
@@ -43,7 +45,7 @@ def _get_json(url, token, client_id, params=None):
             "X-Plex-Token": token,
             "X-Plex-Client-Identifier": client_id,
         },
-        timeout=REQUEST_TIMEOUT,
+        timeout=timeout,
     )
     response.raise_for_status()  # turns HTTP errors (401, 500...) into exceptions
     return response.json()
@@ -112,20 +114,38 @@ def _fetch_live(server_name, config, cache_folder, peek=False, interactive=True)
     if server is None:
         raise RuntimeError(f"No server named '{server_name}' was found.")
 
-    # Step 2: prefer a direct connection (we're not on their network, so
-    # "local" addresses are useless, and relays are slow).
+    # Step 2: try the server's connections until one answers. A server can
+    # list several addresses and some may be dead (an old IP, a blocked
+    # port), so we can't trust the first one. Order of preference: direct
+    # (we're not on their network, so "local" addresses rarely work), then
+    # relay (slow but usually reachable), then local as a last resort.
     connections = server.get("connections", [])
-    connection = next(
-        (c for c in connections if not c.get("relay") and not c.get("local")),
-        connections[0] if connections else None,
-    )
-    if connection is None:
+    if not connections:
         raise RuntimeError(f"'{server_name}' has no connections listed.")
-    base_url = connection["uri"]
+    connections = sorted(
+        connections,
+        key=lambda c: 0 if not c.get("relay") and not c.get("local") else 1 if c.get("relay") else 2,
+    )
     server_token = server["accessToken"]  # per-server token, not your account token
 
-    # Step 3: find the movie libraries on that server.
-    sections = _get_json(f"{base_url}/library/sections", server_token, client_id)
+    # Step 3: find the movie libraries on that server. The first connection
+    # that returns them becomes the one used for the rest of this check.
+    sections = None
+    failures = []
+    for connection in connections:
+        try:
+            sections = _get_json(
+                f"{connection['uri']}/library/sections", server_token, client_id,
+                timeout=CONNECT_TIMEOUT,
+            )
+            base_url = connection["uri"]
+            break
+        except requests.RequestException as error:
+            failures.append(type(error).__name__)
+    if sections is None:
+        raise RuntimeError(
+            f"none of its {len(connections)} connections answered ({', '.join(failures)})"
+        )
     libraries = [d for d in sections["MediaContainer"].get("Directory", [])
                  if d.get("type") == "movie"]
     if not libraries:
