@@ -140,33 +140,135 @@ class Summary:
     per_place: dict  # place name -> (file count, bytes)
 
 
-# Sort choices shown in the dropdown. Each entry is a function that turns a
-# movie into a sortable key, plus whether to reverse the order. Movies with
-# no year always sort last. ("Date Logged" gets added once the exporter
-# writes that field.)
-SORT_OPTIONS = {
-    "Title (A-Z)": (lambda m: m.title.casefold(), False),
-    "Title (Z-A)": (lambda m: m.title.casefold(), True),
-    "Year (newest first)": (lambda m: (m.year is None, -(m.year or 0), m.title.casefold()), False),
-    "Year (oldest first)": (lambda m: (m.year is None, m.year or 0, m.title.casefold()), False),
-    # Groups a director's films together, oldest first. Films with no
-    # director yet sort last.
-    "Director (A-Z)": (
-        lambda m: (not m.directors, (m.directors or "").casefold(), m.year is None, m.year or 0),
+# ----------------------------------------------------------------------
+# Sorting (clicking a column header, like Windows Explorer)
+# ----------------------------------------------------------------------
+# Each sortable column has a key (saved in ui_settings.json) and a rule.
+# A rule is (value function, first-click direction). The value function
+# takes (item, descending, place_rank) and returns something sortable, or
+# None for "blank": blanks always go last in BOTH directions, so flipping
+# a column never fills the top of the list with empty rows. Ties stay in
+# title order (see sort_movies).
+#
+# Dates are ISO text (YYYY-MM-DD), which sorts correctly as plain text.
+
+
+def _largest_file(m):
+    sizes = [f.size_bytes for f in m.files if f.size_bytes is not None]
+    return max(sizes) if sizes else None
+
+
+def _first_place(m, place_rank):
+    """The movie's earliest place in the Places list order (drives, then
+    shares, then Plex servers). Plex servers count, so "Plex only" films
+    still have a place."""
+    ranks = [place_rank.get(f.place_name, len(place_rank)) for f in m.files]
+    ranks += [place_rank.get(server, len(place_rank)) for server in m.servers]
+    return min(ranks) if ranks else None
+
+
+MOVIE_SORTS = {
+    "title": (lambda m, desc, rank: m.title.casefold(), False),
+    "year": (lambda m, desc, rank: m.year, True),
+    "size": (lambda m, desc, rank: _largest_file(m), True),
+    "place": (lambda m, desc, rank: _first_place(m, rank), False),
+    # Newest first uses each film's LATEST log; oldest first its EARLIEST
+    # (and displayed_date shows the same one).
+    "log_date": (lambda m, desc, rank: m.last_logged if desc else m.first_logged, True),
+    # Groups a director's films together, by year. No director yet = blank.
+    "director": (
+        lambda m, desc, rank: (m.directors.casefold(), m.year or 0) if m.directors else None,
         False,
     ),
-    # Dates are ISO text (YYYY-MM-DD), which sorts correctly as plain text.
-    # Newest first uses each film's LATEST log; oldest first uses its EARLIEST.
-    # Films with no date at all always sort last in both directions.
-    "Date logged (newest first)": (lambda m: m.last_logged or "", True),
-    "Date logged (oldest first)": (lambda m: (m.first_logged is None, m.first_logged or ""), False),
+    # True sorts above False when descending, so the first click puts the
+    # ✔ films on top. Never blank.
+    "manual": (lambda m, desc, rank: m.manual, True),
+    "watchlist_date": (lambda m, desc, rank: m.watchlist_added, True),
+}
+
+# The Unmatched tab is a flat list of files with its own columns.
+UNMATCHED_SORTS = {
+    "title": (lambda f, desc, rank: f.path.casefold(), False),   # the File column
+    # Sorts by the text shown: the matched titles, or "Deconfirmed" for a
+    # file you rejected every match for. Files matching nothing are blank.
+    "match": (
+        lambda f, desc, rank: f.matched_to.casefold()
+        or ("deconfirmed" if f.best == "deconfirmed" else None),
+        False,
+    ),
+    "size": (lambda f, desc, rank: f.size_bytes, True),
+    "place": (lambda f, desc, rank: rank.get(f.place_name, len(rank)), False),
+}
+
+DEFAULT_SORT = ("title", False)
+
+# The old Sort dropdown's choices, so a saved choice carries over.
+OLD_SORT_NAMES = {
+    "Title (A-Z)": ("title", False),
+    "Title (Z-A)": ("title", True),
+    "Year (newest first)": ("year", True),
+    "Year (oldest first)": ("year", False),
+    "Director (A-Z)": ("director", False),
+    "Date logged (newest first)": ("log_date", True),
+    "Date logged (oldest first)": ("log_date", False),
 }
 
 
-def displayed_date(movie, sort_name):
-    """The date shown in the 'Logged' column: it matches the sort, so an
-    oldest-first list shows each film's first log, otherwise its latest."""
-    return movie.first_logged if sort_name == "Date logged (oldest first)" else movie.last_logged
+def place_ranks(conn):
+    """{place name: position in the Places list}, for sorting by place."""
+    return {place.name: i for i, place in enumerate(get_places(conn))}
+
+
+def _sorted_blanks_last(items, value, descending):
+    """Sort `items` by `value(item)`, keeping blanks (None) at the end.
+
+    Python's sort is "stable": items that tie keep the order they already
+    had, even with reverse=True. The callers sort by title first, so ties
+    stay alphabetical.
+    """
+    filled = [item for item in items if value(item) is not None]
+    blank = [item for item in items if value(item) is None]
+    filled.sort(key=value, reverse=descending)
+    return filled + blank
+
+
+def sort_movies(movies, column, descending, place_rank):
+    """Sort movies (and the files under each one) by a MOVIE_SORTS column.
+    Any other column (one only the Unmatched tab has) means title A-Z."""
+    if column not in MOVIE_SORTS:
+        column, descending = DEFAULT_SORT
+    rule, _ = MOVIE_SORTS[column]
+    movies = sorted(movies, key=lambda m: m.title.casefold())
+    movies = _sorted_blanks_last(movies, lambda m: rule(m, descending, place_rank), descending)
+    # Size and Place also order the files inside each movie the same way.
+    # (Otherwise files stay in path order.)
+    if column == "size":
+        for m in movies:
+            m.files = _sorted_blanks_last(m.files, lambda f: f.size_bytes, descending)
+    elif column == "place":
+        for m in movies:
+            m.files = _sorted_blanks_last(
+                m.files, lambda f: place_rank.get(f.place_name, len(place_rank)), descending
+            )
+    return movies
+
+
+def sort_unmatched(files, column, descending, place_rank):
+    """Sort Unmatched-tab files by an UNMATCHED_SORTS column. Any other
+    column (a movie-only one like Log Date) means path A-Z."""
+    if column not in UNMATCHED_SORTS:
+        column, descending = DEFAULT_SORT
+    rule, _ = UNMATCHED_SORTS[column]
+    files = sorted(files, key=lambda f: f.path.casefold())
+    return _sorted_blanks_last(files, lambda f: rule(f, descending, place_rank), descending)
+
+
+def displayed_date(movie, column, descending):
+    """The date shown in the 'Log Date' column: it matches the sort, so an
+    oldest-first Log Date sort shows each film's first log, otherwise its latest."""
+    if column == "log_date" and not descending:
+        return movie.first_logged
+    return movie.last_logged
 
 
 def describe_logs(movie):
@@ -406,10 +508,12 @@ def fetch_results(
     remote_place_ids,
     include_not_found,
     excluded_folders,
-    sort_name,
+    sort_column="title",
+    descending=False,
     scope="all",
 ):
-    """Return the list of MovieEntry objects matching the current filters.
+    """Return the list of MovieEntry objects matching the current filters,
+    sorted by `sort_column` (a MOVIE_SORTS key).
 
     `confidences` may include "confirmed" and "deconfirmed" (see the module
     docstring).
@@ -435,9 +539,11 @@ def fetch_results(
         if not needle or needle in _search_key(title) or (directors and needle in _search_key(directors)):
             logs = logs_by_movie.get(movie_id, [])
             dated = [log.logged_date for log in logs if log.logged_date]
-            # A film with no logs falls back to the date it joined the watchlist.
-            first = dated[0] if dated else watchlist_added
-            last = dated[-1] if dated else watchlist_added
+            # Log dates only. A film you haven't logged has none (it sorts
+            # last); its watchlist date has its own column instead of being
+            # mixed in here.
+            first = dated[0] if dated else None
+            last = dated[-1] if dated else None
 
             # Scope: which films are considered at all.
             if scope == "confirmed" and movie_id not in confirmed_movie_ids:
@@ -536,13 +642,7 @@ def fetch_results(
         m for m in movies.values()
         if m.files or m.servers or m.movie_id in not_found_ids
     ]
-    # Sort by title first, then by the chosen key. Python's sort is "stable"
-    # (ties keep their existing order), so films with the same date, or
-    # many logged on the same day, stay in alphabetical order.
-    results.sort(key=lambda m: m.title.casefold())
-    key, reverse = SORT_OPTIONS[sort_name]
-    results.sort(key=key, reverse=reverse)
-    return results
+    return sort_movies(results, sort_column, descending, place_ranks(conn))
 
 
 def summarize(results):
@@ -566,8 +666,10 @@ def has_file_catalog(conn):
     return conn.execute("SELECT 1 FROM disk_files LIMIT 1").fetchone() is not None
 
 
-def fetch_unmatched(conn, search, local_place_ids, excluded_folders):
-    """Video files on the ticked drives that you haven't confirmed for a movie.
+def fetch_unmatched(conn, search, local_place_ids, excluded_folders,
+                    sort_column="title", descending=False):
+    """Video files on the ticked drives that you haven't confirmed for a movie,
+    sorted by `sort_column` (an UNMATCHED_SORTS key).
 
     That is everything except confirmed files: files no movie matched, files
     matched at any confidence, and files you deconfirmed. Each result says
@@ -626,7 +728,7 @@ def fetch_unmatched(conn, search, local_place_ids, excluded_folders):
             if needle not in haystack:
                 continue
         results.append(UnmatchedFile(path, size, place_name, best, matched_to))
-    return results
+    return sort_unmatched(results, sort_column, descending, place_ranks(conn))
 
 
 # ----------------------------------------------------------------------

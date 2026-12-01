@@ -4,7 +4,7 @@ app.py
 The movie library window (PySide6 / Qt). Layout, following your sketch:
 
     +------------------------------------------------------+
-    | Search box                     Sort by [..]  Expand  |
+    | Search box                                   Expand  |
     +----------------------+-------------------------------+
     | Filters (collapsible)| Movie / file tree             |
     |   Confidence         |   Movie                       |
@@ -27,6 +27,9 @@ too, only while "Get Directors" is running.)
 
 Tabs above the list: All / Watched / Watchlist / Confirmed / Deconfirmed /
 Unmatched files (every video file you haven't confirmed yet, matched or not).
+
+Click a column header to sort by it; click again to reverse (like Windows
+Explorer). The sort rules themselves are in queries.py (MOVIE_SORTS).
 
 Movies that aren't in your Letterboxd export can be added by pasting their
 Letterboxd link into the "Link to a movie" box (see AddMovieDialog). They are
@@ -78,12 +81,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
-    QGroupBox,
     QHeaderView,
     QHBoxLayout,
     QLabel,
@@ -140,8 +141,24 @@ CONFIRMED_BORDER = QColor(46, 160, 67, 170)
 # Column titles in their fixed (logical) order. The Director column is last
 # here but is moved to sit after Year on screen (see _build_ui); you can drag
 # columns into any order and the order is remembered.
-COLUMN_COUNT = 7
+COLUMN_COUNT = 9
 DIRECTOR_COLUMN = 6
+# Added after Director so the older column numbers didn't change. They're
+# only shown on the tabs in SCOPES_WITH_EXTRA_COLUMNS (see _fill_tree).
+MANUAL_COLUMN = 7
+WATCHLIST_COLUMN = 8
+SCOPES_WITH_EXTRA_COLUMNS = ("all", "confirmed")
+MANUAL_MARK = "✔"
+
+# Which sort (a queries.MOVIE_SORTS / UNMATCHED_SORTS key) each column's
+# header click picks. Columns left out can't be sorted: Match mixes several
+# confidence levels per movie, so there's no single value to sort it by.
+MOVIE_SORT_COLUMNS = {
+    0: "title", 1: "year", 3: "size", 4: "place", 5: "log_date",
+    DIRECTOR_COLUMN: "director", MANUAL_COLUMN: "manual", WATCHLIST_COLUMN: "watchlist_date",
+}
+# On the Unmatched tab column 2 is "Matched to", which is plain text.
+UNMATCHED_SORT_COLUMNS = {0: "title", 2: "match", 3: "size", 4: "place"}
 
 # Zoom: the whole UI font is scaled between these limits, in these steps.
 ZOOM_STEP = 0.1
@@ -934,9 +951,9 @@ class MainWindow(QMainWindow):
         self.search_box.setMaximumWidth(950)
         self.search_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
-        self.sort_box = QComboBox()
-        self.sort_box.addItems(queries.SORT_OPTIONS.keys())
-        self.sort_box.currentIndexChanged.connect(self.schedule_refresh)
+        # The current sort: a column key from queries.MOVIE_SORTS and its
+        # direction. Changed by clicking a column header (_on_header_clicked).
+        self.sort_column, self.sort_descending = queries.DEFAULT_SORT
 
         expand_button = QPushButton("Expand all")
         collapse_button = QPushButton("Collapse all")
@@ -947,7 +964,7 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self.search_box, stretch=4)
         top_row.addStretch(1)
 
-        # Sort and expand/collapse sit just above the results list.
+        # Expand/collapse sit just above the results list.
         # Scope tabs (All / Watched / Watchlist) on the left of the same row.
         self.scope_keys = list(queries.SCOPES)
         self.scope_bar = QTabBar()
@@ -960,8 +977,6 @@ class MainWindow(QMainWindow):
         controls_row = QHBoxLayout()
         controls_row.addWidget(self.scope_bar)
         controls_row.addStretch()
-        controls_row.addWidget(QLabel("Sort by:"))
-        controls_row.addWidget(self.sort_box)
         controls_row.addWidget(expand_button)
         controls_row.addWidget(collapse_button)
 
@@ -973,7 +988,8 @@ class MainWindow(QMainWindow):
         # --- Results tree (right side) ---
         self.tree = FileTree()
         self.tree.setHeaderLabels(
-            ["Movie / File", "Year", "Match", "Size", "Place", "Logged", "Director"]
+            ["Movie / File", "Year", "Match", "Size", "Place", "Log Date", "Director",
+             "Manual", "Watchlist Date"]
         )
         self.tree.setAlternatingRowColors(True)
         self.tree.setUniformRowHeights(True)
@@ -987,6 +1003,10 @@ class MainWindow(QMainWindow):
         self._setup_header_modes()
         header.sectionResized.connect(self.schedule_save)
         header.sectionMoved.connect(self.schedule_save)
+        # Clicking a header sorts by that column (see _on_header_clicked).
+        # The tree's own sorting stays OFF: it would compare the text on
+        # screen ("999 MB" above "1.2 GB") and shuffle the file rows.
+        header.sectionClicked.connect(self._on_header_clicked)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
         # Shift/Ctrl-click several rows to confirm (or link) them together.
@@ -1031,13 +1051,15 @@ class MainWindow(QMainWindow):
         self.filter_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         sidebar_layout.addWidget(self.filter_scroll, stretch=1)
 
-        info_box = QGroupBox("Info")
-        info_layout = QVBoxLayout(info_box)
+        # Info (totals) is pinned under the filters, outside their scroll
+        # area. Collapsing it leaves just its "▶ Info" header in the bottom
+        # left, and the filters above stretch into the freed space.
+        self.info_section = CollapsibleSection("Info", expanded=True, select_buttons=False)
         self.info_label = QLabel()
         self.info_label.setWordWrap(True)
         self.info_label.setTextFormat(Qt.RichText)
-        info_layout.addWidget(self.info_label)
-        sidebar_layout.addWidget(info_box)
+        self.info_section.add_widget(self.info_label)
+        sidebar_layout.addWidget(self.info_section)
 
         # --- Put it all together ---
         self.splitter = splitter = QSplitter(Qt.Horizontal)
@@ -1128,7 +1150,8 @@ class MainWindow(QMainWindow):
     def _collect_settings(self):
         """Gather everything worth remembering from the widgets."""
         sections = {"confidence": self.confidence_section.get_state(),
-                    "exclude": self.exclude_section.get_state()}
+                    "exclude": self.exclude_section.get_state(),
+                    "info": self.info_section.get_state()}
         for kind, section in self.place_sections.items():
             sections[kind] = section.get_state()
         return {
@@ -1136,7 +1159,7 @@ class MainWindow(QMainWindow):
             # Window position/size/maximized, packed as text for the JSON file.
             "geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
             "splitter": self.splitter.sizes(),
-            "sort": self.sort_box.currentText(),
+            "sort": {"column": self.sort_column, "descending": self.sort_descending},
             "scope": self.scope_key(),
             # Column widths and order, packed as text for the JSON file.
             "header": bytes(self.tree.header().saveState().toBase64()).decode("ascii"),
@@ -1164,11 +1187,14 @@ class MainWindow(QMainWindow):
         if isinstance(sizes, list) and len(sizes) == 2 and all(isinstance(n, int) for n in sizes):
             self.splitter.setSizes(sizes)
 
-        sort_name = saved.get("sort")
-        if sort_name in queries.SORT_OPTIONS:
-            self.sort_box.blockSignals(True)
-            self.sort_box.setCurrentText(sort_name)
-            self.sort_box.blockSignals(False)
+        sort = saved.get("sort")
+        if isinstance(sort, str):  # saved by the old Sort dropdown
+            sort = queries.OLD_SORT_NAMES.get(sort)
+        elif isinstance(sort, dict):
+            sort = (sort.get("column"), sort.get("descending"))
+        known = (*queries.MOVIE_SORTS, *queries.UNMATCHED_SORTS)
+        if sort and sort[0] in known and isinstance(sort[1], bool):
+            self.sort_column, self.sort_descending = sort
 
         scope = saved.get("scope")
         if scope in self.scope_keys:
@@ -1202,7 +1228,8 @@ class MainWindow(QMainWindow):
 
         sections = saved.get("sections", {})
         all_sections = {"confidence": self.confidence_section,
-                        "exclude": self.exclude_section, **self.place_sections}
+                        "exclude": self.exclude_section, "info": self.info_section,
+                        **self.place_sections}
         for name, section in all_sections.items():
             if isinstance(sections.get(name), dict):
                 section.apply_state(sections[name])
@@ -1239,10 +1266,18 @@ class MainWindow(QMainWindow):
         return [self.exclude_list.item(i).text() for i in range(self.exclude_list.count())]
 
     def _setup_header_modes(self):
-        """Make every column manually resizable (and not stretching)."""
+        """Make every column manually resizable (and not stretching), and
+        the headers clickable for sorting with the ▲/▼ arrow showing.
+
+        Called again after the saved column layout is restored, because
+        that saved layout also records these switches. A layout saved
+        before header sorting existed would otherwise turn clicking off.
+        """
         header = self.tree.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
 
     def _column_minimums(self):
         """The least width each column should have, whatever is listed right now.
@@ -1264,6 +1299,8 @@ class MainWindow(QMainWindow):
             4: wide("D:"),
             5: wide("0000-00-00"),
             DIRECTOR_COLUMN: wide("Christopher Nolan"),
+            MANUAL_COLUMN: wide("Manual"),
+            WATCHLIST_COLUMN: wide("Watchlist Date"),
         }
 
     def _fit_column(self, column):
@@ -1289,10 +1326,16 @@ class MainWindow(QMainWindow):
     def refresh(self):
         """Run the query for the current filters and redraw everything."""
         scope = self.scope_key()
-        # The Confirmed and Unmatched tabs ignore the Confidence boxes, and
-        # Unmatched is a list of files, so sorting by movie doesn't apply.
+        # The Confirmed and Unmatched tabs ignore the Confidence boxes.
         self.confidence_section.setEnabled(scope not in SCOPES_WITHOUT_CONFIDENCE)
-        self.sort_box.setEnabled(scope != "unmatched")
+        self._show_sort_arrow()
+        # Manual / Watchlist Date only appear on the All and Confirmed tabs.
+        # (Watchlist already shows that date in its date column, and Unmatched
+        # lists files, not movies.)
+        hide_extras = scope not in SCOPES_WITH_EXTRA_COLUMNS
+        header = self.tree.header()
+        for column in (MANUAL_COLUMN, WATCHLIST_COLUMN):
+            header.setSectionHidden(column, hide_extras)
 
         if scope == "unmatched":
             self.results = []
@@ -1301,6 +1344,9 @@ class MainWindow(QMainWindow):
                 search=self.search_box.text(),
                 local_place_ids=self._checked_place_ids(["local", "network"]),
                 excluded_folders=self._excluded_folders(),
+                # A movie-only sort (Year, Log Date...) falls back to path order.
+                sort_column=self.sort_column,
+                descending=self.sort_descending,
             )
             self._fill_unmatched_tree(files)
             self._update_info_unmatched(files)
@@ -1315,12 +1361,53 @@ class MainWindow(QMainWindow):
             remote_place_ids=self._checked_place_ids(["remote"]),
             include_not_found="not_found" in confidence_choices,
             excluded_folders=self._excluded_folders(),
-            sort_name=self.sort_box.currentText(),
+            sort_column=self.sort_column,
+            descending=self.sort_descending,
             scope=scope,
         )
         self.results = results
         self._fill_tree(results)
         self._update_info(results)
+
+    def _sort_columns(self):
+        """{column number: sort key} for the current tab's header clicks."""
+        return UNMATCHED_SORT_COLUMNS if self.scope_key() == "unmatched" else MOVIE_SORT_COLUMNS
+
+    def _on_header_clicked(self, column):
+        """Sort by the clicked column, like Windows Explorer: the first click
+        goes in that column's natural direction (A-Z, newest, biggest...),
+        and clicking the same column again reverses it."""
+        key = self._sort_columns().get(column)
+        if key is None:          # Match: not sortable
+            self._show_sort_arrow()  # Qt moved the arrow by itself; put it back
+            return
+        if key == self.sort_column:
+            self.sort_descending = not self.sort_descending
+        else:
+            rules = queries.UNMATCHED_SORTS if self.scope_key() == "unmatched" else queries.MOVIE_SORTS
+            self.sort_column = key
+            self.sort_descending = rules[key][1]
+        self.refresh()
+        self.schedule_save()
+
+    def _show_sort_arrow(self):
+        """Put the header's ▲/▼ on the column that's actually sorted.
+
+        Qt flips the arrow on any clicked header by itself, so this is
+        called after every click and refresh to keep it truthful. A sort the
+        current tab can't do (e.g. Log Date on Unmatched) shows on the first
+        column, which is what that tab falls back to.
+        """
+        columns = self._sort_columns()
+        column = next((c for c, key in columns.items() if key == self.sort_column), None)
+        descending = self.sort_descending
+        if column is None:
+            column, descending = 0, False
+        order = Qt.DescendingOrder if descending else Qt.AscendingOrder
+        header = self.tree.header()
+        header.blockSignals(True)  # setting the arrow isn't a click
+        header.setSortIndicator(column, order)
+        header.blockSignals(False)
 
     def _all_tree_items(self):
         """Every row in the tree in on-screen order (movies, then their files)."""
@@ -1360,22 +1447,27 @@ class MainWindow(QMainWindow):
         self.tree.clear()
         bold = QFont(self.tree.font())
         bold.setBold(True)
-        sort_name = self.sort_box.currentText()
         # Column titles (the Unmatched tab uses different ones). In the
-        # Watchlist scope the date column means "added to watchlist".
-        date_title = "Added" if self.scope_key() == "watchlist" else "Logged"
-        titles = ("Movie / File", "Year", "Match", "Size", "Place", date_title, "Director")
+        # Watchlist scope the date column holds the date added to the
+        # watchlist, so it's titled to match the All tab's column of that name.
+        date_title = "Watchlist Date" if self.scope_key() == "watchlist" else "Log Date"
+        titles = ("Movie / File", "Year", "Match", "Size", "Place", date_title, "Director",
+                  "Manual", "Watchlist Date")
         for column, title in enumerate(titles):
             self.tree.headerItem().setText(column, title)
 
         for movie in results:
-            logged = queries.displayed_date(movie, sort_name) or ""
-            top = QTreeWidgetItem(
-                [movie.title, str(movie.year or ""), "", "", "", logged, movie.directors or ""]
-            )
+            logged = queries.displayed_date(movie, self.sort_column, self.sort_descending) or ""
+            top = QTreeWidgetItem([
+                movie.title, str(movie.year or ""), "", "", "", logged, movie.directors or "",
+                MANUAL_MARK if movie.manual else "", movie.watchlist_added or "",
+            ])
             top.setFont(0, bold)
             if movie.directors:
                 top.setToolTip(DIRECTOR_COLUMN, movie.directors)
+            if movie.manual:
+                top.setTextAlignment(MANUAL_COLUMN, Qt.AlignCenter)
+                top.setToolTip(MANUAL_COLUMN, "Added by hand (not in your Letterboxd export)")
             # Stash (title, year, Letterboxd link) for the right-click menu.
             top.setData(0, Qt.UserRole + 1, (movie.title, movie.year, movie.letterboxd_url))
             # Hovering a movie lists every dated log (rewatches included).
@@ -1463,7 +1555,7 @@ class MainWindow(QMainWindow):
         icons = {"strong": "✅", "basic": "🟡", "low": "⚠️", "deconfirmed": "🚫"}
         self.tree.setUpdatesEnabled(False)
         self.tree.clear()
-        for column, title in enumerate(("File", "", "Matched to", "Size", "Place", "", "")):
+        for column, title in enumerate(("File", "", "Matched to", "Size", "Place", "", "", "", "")):
             self.tree.headerItem().setText(column, title)
         for f in files:
             if f.matched_to:
