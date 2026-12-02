@@ -41,6 +41,9 @@ Keys (with file rows selected in the list):
     Backspace  deconfirm ("not this movie") / restore
     L          link the file to a different movie (any tab)
     F          Auto-Find on Letterboxd & Link (looks the file up from its name)
+    R          Refresh Search Results: search the drives again for just the
+               selected movie(s), e.g. right after adding a file (any row
+               under a movie counts as that movie)
 
 Run with:  python app.py
 Requires:  python -m pip install PySide6
@@ -169,6 +172,10 @@ ZOOM_MAX = 3.0
 # than this many seconds (or has never been timed). A quick scan makes a
 # misclick harmless, so it just runs.
 CONFIRM_RESCAN_IF_SLOWER_THAN = 15
+
+# Where each movie row keeps its movie id (for "Refresh Search Results").
+# Qt.UserRole + 1 to + 4 are already taken (see _fill_tree and FileTree).
+MOVIE_ID_ROLE = Qt.UserRole + 5
 
 # Size of the toolbar icons at 100% zoom, in pixels.
 TOOLBAR_ICON_SIZE = 28
@@ -1032,6 +1039,10 @@ class MainWindow(QMainWindow):
         self.autofind_shortcut = QShortcut(QKeySequence(Qt.Key_F), self.tree)
         self.autofind_shortcut.setContext(Qt.WidgetShortcut)
         self.autofind_shortcut.activated.connect(self.auto_find_and_link)
+        # R: search again for the selected movie(s), e.g. after adding a file.
+        self.refresh_shortcut = QShortcut(QKeySequence(Qt.Key_R), self.tree)
+        self.refresh_shortcut.setContext(Qt.WidgetShortcut)
+        self.refresh_shortcut.activated.connect(self.refresh_selected_movies)
         expand_button.clicked.connect(self.tree.expandAll)
         collapse_button.clicked.connect(self.tree.collapseAll)
 
@@ -1470,6 +1481,7 @@ class MainWindow(QMainWindow):
                 top.setToolTip(MANUAL_COLUMN, "Added by hand (not in your Letterboxd export)")
             # Stash (title, year, Letterboxd link) for the right-click menu.
             top.setData(0, Qt.UserRole + 1, (movie.title, movie.year, movie.letterboxd_url))
+            top.setData(0, MOVIE_ID_ROLE, movie.movie_id)
             # Hovering a movie lists every dated log (rewatches included).
             tooltip = queries.describe_logs(movie)
             if tooltip:
@@ -1695,6 +1707,16 @@ class MainWindow(QMainWindow):
         library_menu.addAction(self.rescan_action)
         library_menu.addAction(self.plex_action)
         library_menu.addAction(self.directors_action)
+        # Menu only (no toolbar button): it acts on the selection, like the
+        # right-click item. "(R)" is the key, which works in the list itself.
+        self.refresh_selected_action = QAction("Refresh &Search Results for Selected (R)", self)
+        self.refresh_selected_action.setToolTip(
+            "Search your drives again for just the selected movie(s)"
+        )
+        # lambda: `triggered` sends a `checked` flag that would otherwise
+        # land in refresh_selected_movies' movie_ids argument.
+        self.refresh_selected_action.triggered.connect(lambda: self.refresh_selected_movies())
+        library_menu.addAction(self.refresh_selected_action)
         library_menu.addSeparator()
         manual_action = QAction("&Manually Added Movies...", self)
         manual_action.triggered.connect(self.show_manual_movies)
@@ -1924,6 +1946,54 @@ class MainWindow(QMainWindow):
         self._flash_status(f"Rescan finished in {seconds:.0f} seconds.")
         self.check_merges()
 
+    def _selected_movie_ids(self):
+        """Movie ids behind the selection: a movie row, or a file / Plex row
+        under one (which counts as its movie). No duplicates, list order."""
+        ids = []
+        for item in self.tree.selectedItems():
+            movie_row = item if item.parent() is None else item.parent()
+            movie_id = movie_row.data(0, MOVIE_ID_ROLE)
+            if movie_id is not None:
+                ids.append(movie_id)
+        return list(dict.fromkeys(ids))
+
+    def refresh_selected_movies(self, movie_ids=None):
+        """R / right-click: search Everything again for just these movies.
+
+        Much quicker than Rescan Drives when you've just added a file. No
+        "are you sure?": it only ever adds what's on disk and keeps every
+        confirmation, so a misclick does no harm.
+        """
+        if self._thread is not None:
+            self._flash_status("Wait for the current task to finish first.")
+            return
+        if movie_ids is None:
+            movie_ids = self._selected_movie_ids()
+        if not movie_ids:
+            self._flash_status(
+                "Select one or more movies first (the Unmatched files tab has no movies)."
+            )
+            return
+        self._start_task(
+            "Refreshing search results",
+            lambda progress, note, cancel: scanner.refresh_movies(
+                movie_ids, progress=progress, cancel_event=cancel
+            ),
+            self._refresh_selected_done,
+        )
+
+    def _refresh_selected_done(self, summary):
+        # The sidebar is rebuilt too: a new file may be on a drive it hasn't seen.
+        self._rebuild_filter_sections()
+        self.refresh_keep_position()
+        movies = summary["movies"]
+        noun = "movie" if movies == 1 else "movies"
+        new = summary["new_files"]
+        new_text = "no new files" if new == 0 else f"{new} new file{'s' if new != 1 else ''}"
+        self._flash_status(
+            f"Refreshed {movies} {noun}: {summary['files']} file(s) in total, {new_text}."
+        )
+
     def _plex_done(self, summary):
         self._after_data_change()
         self._flash_status(
@@ -1958,6 +2028,7 @@ class MainWindow(QMainWindow):
         self.plex_action.setEnabled(not running)
         self.directors_action.setEnabled(not running)
         self.find_links_action.setEnabled(not running)
+        self.refresh_selected_action.setEnabled(not running)
         self.task_label.setText(f"{self._task_text}..." if running else "")
         self.task_progress.setRange(0, 0)  # "busy" animation until real numbers arrive
         for widget in (self.task_label, self.task_progress, self.cancel_button):
@@ -2497,11 +2568,24 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         if movie:
             title, year, letterboxd_link = movie
+            # Inside a multi-row selection: the whole selection; else this movie.
+            refresh_ids = self._selected_movie_ids() if item.isSelected() else []
+            if not refresh_ids:
+                refresh_ids = [item.data(0, MOVIE_ID_ROLE)]
+            count = len(refresh_ids)
+            refresh = menu.addAction(
+                "Refresh search results (R)" if count == 1
+                else f"Refresh search results for {count} movies (R)"
+            )
+            refresh.setEnabled(self._thread is None)  # not while a task runs
+            menu.addSeparator()
             copy_title = menu.addAction("Copy title")
             duckduckgo = menu.addAction("Search DuckDuckGo")
             letterboxd = menu.addAction("Find on Letterboxd")
             chosen = menu.exec(self.tree.viewport().mapToGlobal(position))
-            if chosen == copy_title:
+            if chosen == refresh:
+                self.refresh_selected_movies(refresh_ids)
+            elif chosen == copy_title:
                 QGuiApplication.clipboard().setText(title)
             elif chosen == duckduckgo:
                 QDesktopServices.openUrl(QUrl(duckduckgo_url(title, year)))

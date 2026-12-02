@@ -16,6 +16,8 @@ Searches Everything for every movie in movies.db and records what it finds:
 Used two ways:
   * python scanner.py          from the command line (prints progress)
   * run_scan(...)              called by the app's "Rescan Drives" button
+  * refresh_movies(ids, ...)   the app's "Refresh Search Results" (R): searches
+                               again for just the selected movies
 
 Requirements: Everything must be running, and "es_path" in config.json
 must point at es.exe (see everything_search.es_path).
@@ -113,11 +115,13 @@ def search_all(titles, progress, cancel_event):
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-def save_results(conn, movies, found, all_files):
-    """Phase 2: replace the stored locations and file list with the new results."""
-    place_cache = {}
-    conn.execute("DELETE FROM locations")  # places are kept; they're just drives
-    conn.execute("DELETE FROM disk_files")
+def insert_locations(conn, place_cache, movies, found):
+    """Write one `locations` row per file found for each movie.
+
+    Shared by the full scan and the per-movie refresh, so both rate and
+    store files in exactly the same way. `movies` is a list of
+    (movie_id, title, year) and `found` the matching list of file lists.
+    """
     for (movie_id, _title, year), files in zip(movies, found):
         for path, size in files:
             place = place_for_path(path)
@@ -130,8 +134,10 @@ def save_results(conn, movies, found, all_files):
                 (movie_id, place_id, path, size, match_confidence(path, year)),
             )
 
-    # Every video file Everything knows about, claimed by a movie or not.
-    for path, size in all_files:
+
+def insert_disk_files(conn, place_cache, files):
+    """Add (path, size) pairs to `disk_files`; ones already there are skipped."""
+    for path, size in files:
         place = place_for_path(path)
         if place is None:
             continue
@@ -140,6 +146,16 @@ def save_results(conn, movies, found, all_files):
             "INSERT OR IGNORE INTO disk_files (path, place_id, size_bytes) VALUES (?, ?, ?)",
             (path, place_id, size),
         )
+
+
+def save_results(conn, movies, found, all_files):
+    """Phase 2: replace the stored locations and file list with the new results."""
+    place_cache = {}
+    conn.execute("DELETE FROM locations")  # places are kept; they're just drives
+    conn.execute("DELETE FROM disk_files")
+    insert_locations(conn, place_cache, movies, found)
+    # Every video file Everything knows about, claimed by a movie or not.
+    insert_disk_files(conn, place_cache, all_files)
 
     # Decisions saved before es.exe was read as UTF-8 may have garbled names
     # ("Am�lie"); match them to the correctly read files first.
@@ -181,6 +197,74 @@ def run_scan(db_path=DB_PATH, progress=None, cancel_event=None):
         conn.close()
 
     return time.time() - started
+
+
+def refresh_movies(movie_ids, db_path=DB_PATH, progress=None, cancel_event=None):
+    """Search again for just these movies, leaving every other movie alone.
+
+    Handy right after adding a file: a few es.exe searches instead of a
+    full rescan. It follows the same two phases as run_scan (search first,
+    then save in one quick transaction), so a cancelled or failed refresh
+    changes nothing.
+
+    What it does NOT do: forget files that were deleted from disk. A file
+    gone from one movie's search simply drops out of that movie's
+    `locations`, but `disk_files` (the Unmatched tab) only learns about
+    deletions from a full rescan. That keeps the refresh fast.
+
+    Returns a dict: movies (how many were refreshed), files (how many files
+    they have now) and new_files (how many of those weren't there before).
+    """
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        links.ensure_tables(conn)
+        # "?, ?, ?" with one placeholder per id: SQLite can't take a Python
+        # list as a single parameter.
+        marks = ", ".join("?" * len(movie_ids))
+        movies = conn.execute(
+            f"SELECT id, title, year FROM movies WHERE id IN ({marks}) ORDER BY id",
+            list(movie_ids),
+        ).fetchall()
+        before = {
+            (movie_id, path.casefold())
+            for movie_id, path in conn.execute(
+                f"SELECT movie_id, path FROM locations WHERE movie_id IN ({marks})",
+                list(movie_ids),
+            )
+        }
+
+        found = search_all([title for _, title, _ in movies], progress, cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanCancelled()
+
+        try:
+            place_cache = {}
+            # Replace only these movies' rows; everyone else's stay as they are.
+            conn.execute(f"DELETE FROM locations WHERE movie_id IN ({marks})", list(movie_ids))
+            insert_locations(conn, place_cache, movies, found)
+            # New files join the full file list too, so the Unmatched tab
+            # and confirmed-file matching know about them.
+            insert_disk_files(conn, place_cache, [f for files in found for f in files])
+            # A confirmed file that the title search can't find (an oddly
+            # named file linked by hand) is put back by name + size.
+            links.restore_confirmed_locations(conn)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+        after = {
+            (movie_id, path.casefold())
+            for movie_id, path in conn.execute(
+                f"SELECT movie_id, path FROM locations WHERE movie_id IN ({marks})",
+                list(movie_ids),
+            )
+        }
+    finally:
+        conn.close()
+
+    return {"movies": len(movies), "files": len(after), "new_files": len(after - before)}
 
 
 def print_summary(conn):
