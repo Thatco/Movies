@@ -28,6 +28,10 @@ too, only while "Get Directors" is running.)
 Tabs above the list: All / Watched / Watchlist / Confirmed / Deconfirmed /
 Unmatched files (every video file you haven't confirmed yet, matched or not).
 
+File > Import Letterboxd Data loads a new Letterboxd export (the .zip as
+downloaded), backing up movies.db first, then offers to search the drives
+for just the films that are new.
+
 Click a column header to sort by it; click again to reverse (like Windows
 Explorer). The sort rules themselves are in queries.py (MOVIE_SORTS).
 
@@ -1702,6 +1706,15 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(self.autofind_action)
         self.addToolBar(Qt.TopToolBarArea, self.toolbar)
 
+        # File menu first, so it sits leftmost like in other programs.
+        file_menu = self.menuBar().addMenu("&File")
+        self.import_action = QAction("&Import Letterboxd Data...", self)
+        self.import_action.setToolTip(
+            "Load a Letterboxd export (the .zip as downloaded, or its ratings.csv)"
+        )
+        self.import_action.triggered.connect(self.import_letterboxd)
+        file_menu.addAction(self.import_action)
+
         # The same actions in a menu, for keyboard and screen-reader users.
         library_menu = self.menuBar().addMenu("&Library")
         library_menu.addAction(self.rescan_action)
@@ -1993,6 +2006,87 @@ class MainWindow(QMainWindow):
         self._flash_status(
             f"Refreshed {movies} {noun}: {summary['files']} file(s) in total, {new_text}."
         )
+        # After an import this is the merge check the import had to skip.
+        # It only asks about merges you haven't already said No to.
+        self.check_merges()
+
+    def import_letterboxd(self):
+        """File > Import Letterboxd Data: pick an export and load it.
+
+        Replaces the old routine of unzipping by hand and running
+        movie_list_export.py then database.py. The steps run in the
+        background: back up movies.db, put the export in
+        data/letterboxd-exports/, build MovieList.json, load it.
+        """
+        if self._thread is not None:
+            self._flash_status("Wait for the current task to finish first.")
+            return
+        chosen, _filter = QFileDialog.getOpenFileName(
+            self, "Import Letterboxd Data", str(Path.home() / "Downloads"),
+            "Letterboxd export (*.zip ratings.csv);;All files (*)",
+        )
+        if not chosen:
+            return
+
+        def task(progress, _note, _cancel):
+            # Imported here, like the Plex code: only needed for this task.
+            import database
+            import movie_list_export
+
+            lines = []  # the export's summary, shown when it's done
+            progress(0, 4, "Backing up the database")
+            backup = database.backup_database("before-import")
+            progress(1, 4, "Unpacking the export")
+            folder = movie_list_export.import_export(chosen)
+            progress(2, 4, "Reading the export")
+            entries = movie_list_export.build_movie_list(folder, log=lines.append)
+            movie_list_export.write_movie_list(entries)
+            progress(3, 4, "Loading films into the database")
+            summary = database.load_movie_list()
+            summary.update(folder=folder, backup=backup, lines=lines)
+            return summary
+
+        self._start_task("Importing Letterboxd data", task, self._import_done)
+
+    def _import_done(self, summary):
+        self._after_data_change()
+        new_ids = summary["new_ids"]
+        backup = summary["backup"]
+        text = (
+            f"Imported {summary['folder'].name}.\n\n"
+            f"{summary['movies']} films and {summary['logs']} dated logs in the library, "
+            f"{len(new_ids)} of them new.\n\n" + "\n".join(summary["lines"])
+        )
+        if backup:
+            text += f"\n\nThe database was backed up first, to data/backups/{backup.name}."
+        if not new_ids:
+            QMessageBox.information(self, "Import Letterboxd Data", text)
+        else:
+            # Name a few of the new films so you can see what arrived.
+            marks = ", ".join("?" * len(new_ids))
+            titles = [
+                f"  • {title} ({year or '?'})"
+                for title, year in self.conn.execute(
+                    f"SELECT title, year FROM movies WHERE id IN ({marks}) ORDER BY title LIMIT 10",
+                    new_ids,
+                )
+            ]
+            if len(new_ids) > len(titles):
+                titles.append(f"  ...and {len(new_ids) - len(titles)} more")
+            noun = "film" if len(new_ids) == 1 else "films"
+            answer = QMessageBox.question(
+                self, "Import Letterboxd Data",
+                f"{text}\n\nNew {noun}:\n" + "\n".join(titles)
+                + f"\n\nSearch your drives for the {len(new_ids)} new {noun} now?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+            )
+            if answer == QMessageBox.Yes:
+                self.refresh_selected_movies(new_ids)
+        # A manually added movie may now be in the Letterboxd list too.
+        # Not while the drive search is running: the merge writes to the
+        # database, so it waits for that search to finish.
+        if self._thread is None:
+            self.check_merges()
 
     def _plex_done(self, summary):
         self._after_data_change()
@@ -2029,6 +2123,7 @@ class MainWindow(QMainWindow):
         self.directors_action.setEnabled(not running)
         self.find_links_action.setEnabled(not running)
         self.refresh_selected_action.setEnabled(not running)
+        self.import_action.setEnabled(not running)
         self.task_label.setText(f"{self._task_text}..." if running else "")
         self.task_progress.setRange(0, 0)  # "busy" animation until real numbers arrive
         for widget in (self.task_label, self.task_progress, self.cancel_button):

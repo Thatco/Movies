@@ -38,30 +38,85 @@ single log made from its rating date (Source "rating") so it still has a date.
 
 import csv
 import json
+import shutil
 import sys
+import zipfile
 from pathlib import Path
 
-# Unzip each Letterboxd export into its own folder inside EXPORTS_FOLDER
-# (data/letterboxd-exports, see config.py). The newest export is picked
-# automatically, so nothing here needs editing.
+# Each Letterboxd export lives in its own folder inside EXPORTS_FOLDER
+# (data/letterboxd-exports, see config.py). The app's File > Import
+# Letterboxd Data puts it there (import_export below); on the command line
+# the newest one is picked automatically.
 from config import EXPORTS_FOLDER, MOVIE_LIST_PATH as OUTPUT_PATH
 
 
-def find_csv_path() -> Path:
-    """The newest export's ratings.csv, or ask for one if none is found."""
+def newest_export():
+    """The newest export folder in EXPORTS_FOLDER (by its ratings.csv), or None."""
     found = sorted(EXPORTS_FOLDER.glob("*/ratings.csv"), key=lambda p: p.stat().st_mtime)
-    if found:
-        print(f"Using the newest export: {found[-1].parent.name}")
-        return found[-1]
+    return found[-1].parent if found else None
 
-    # Imported here so the script still runs where easygui isn't installed,
-    # as long as an export is found in EXPORTS_FOLDER.
-    import easygui
 
-    chosen = easygui.fileopenbox(title="Select Letterboxd ratings.csv")
-    if not chosen:
-        sys.exit("No file selected. Exiting.")
-    return Path(chosen)
+class BadExportError(Exception):
+    """The chosen file or folder isn't a usable Letterboxd export.
+
+    Raised instead of sys.exit() so the app (which runs this on a background
+    thread) can show the message; on the command line main() turns it into
+    a plain exit message.
+    """
+
+
+def _free_folder(name):
+    """A folder path in EXPORTS_FOLDER that doesn't exist yet: name, name (2)..."""
+    target = EXPORTS_FOLDER / name
+    number = 2
+    while target.exists():
+        target = EXPORTS_FOLDER / f"{name} ({number})"
+        number += 1
+    return target
+
+
+def import_export(source) -> Path:
+    """Put a Letterboxd export into EXPORTS_FOLDER and return its folder.
+
+    `source` can be:
+      * the .zip exactly as Letterboxd sends it (unzipped into a new folder
+        named after the zip), or
+      * an unzipped export: its folder or the ratings.csv inside it (copied
+        in, unless it's already inside EXPORTS_FOLDER).
+    Older exports are left where they are, so nothing is ever overwritten.
+    """
+    source = Path(source)
+    EXPORTS_FOLDER.mkdir(parents=True, exist_ok=True)
+
+    if source.suffix.lower() == ".zip":
+        target = _free_folder(source.stem)
+        try:
+            with zipfile.ZipFile(source) as archive:
+                # Check before unzipping, so a wrong zip leaves nothing behind.
+                names = archive.namelist()
+                if not any(Path(n).name == "ratings.csv" for n in names):
+                    raise BadExportError(f"{source.name} has no ratings.csv in it.")
+                # extractall refuses to write outside `target` (it strips
+                # "..\" and drive letters from the names inside the zip).
+                archive.extractall(target)
+        except zipfile.BadZipFile:
+            raise BadExportError(f"{source.name} isn't a readable zip file.") from None
+        # Normally ratings.csv sits at the top of the zip; if it was zipped
+        # inside a folder instead, use that folder.
+        if not (target / "ratings.csv").exists():
+            target = next(target.rglob("ratings.csv")).parent
+        return target
+
+    folder = source.parent if source.name.lower() == "ratings.csv" else source
+    if not (folder / "ratings.csv").is_file():
+        raise BadExportError(f"No ratings.csv found in {folder}.")
+    if folder.resolve().is_relative_to(EXPORTS_FOLDER.resolve()):
+        return folder  # already in place
+    target = _free_folder(folder.name)
+    # Plain copy (not copy2): the copies get today's date, so newest_export()
+    # (which goes by date) treats the one you just imported as the newest.
+    shutil.copytree(folder, target, copy_function=shutil.copy)
+    return target
 
 
 def read_rows(csv_path: Path) -> list[dict]:
@@ -73,7 +128,7 @@ def read_rows(csv_path: Path) -> list[dict]:
     with csv_path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         if reader.fieldnames is None or "Name" not in reader.fieldnames:
-            sys.exit(
+            raise BadExportError(
                 f"Couldn't find a 'Name' column in {csv_path.name}. "
                 f"Columns found: {reader.fieldnames}"
             )
@@ -182,24 +237,26 @@ def finish_film(film: dict) -> dict:
     return film
 
 
-def read_optional(folder: Path, name: str):
+def read_optional(folder: Path, name: str, log=print):
     """Rows of an optional CSV in the export folder, or None if absent."""
     path = folder / name
     if not path.exists():
-        print(f"No {name} found next to ratings.csv - skipping it.")
+        log(f"No {name} found next to ratings.csv - skipping it.")
         return None
     return read_rows(path)
 
 
-def main() -> None:
-    csv_path = find_csv_path()
-    folder = csv_path.parent
+def build_movie_list(folder: Path, log=print) -> list[dict]:
+    """Read one export folder and return the film entries (see the top).
 
+    `log` receives the progress messages: print on the command line; the
+    app passes its own function instead.
+    """
     films: dict = {}
-    add_ratings(films, read_rows(csv_path))
+    add_ratings(films, read_rows(folder / "ratings.csv"))
     rated_only_count = len(films)
 
-    rows = read_optional(folder, "diary.csv")
+    rows = read_optional(folder, "diary.csv", log)
     if rows is not None:
         add_diary(films, rows, "diary")
 
@@ -214,28 +271,46 @@ def main() -> None:
     for path in found_orphans:
         orphan_rows = read_rows(path)
         add_diary(films, orphan_rows, "orphaned diary")
-        print(f"Read {len(orphan_rows)} orphaned diary entries from {path.relative_to(folder)}")
+        log(f"Read {len(orphan_rows)} orphaned diary entries from {path.relative_to(folder)}")
     if not found_orphans:
-        print("No orphaned diary entries found (orphaned/diary.csv) - skipping them.")
+        log("No orphaned diary entries found (orphaned/diary.csv) - skipping them.")
     diary_only_count = len(films) - rated_only_count  # films absent from ratings.csv
 
-    rows = read_optional(folder, "watchlist.csv")
+    rows = read_optional(folder, "watchlist.csv", log)
     if rows is not None:
         add_watchlist(films, rows)
 
     entries = [finish_film(film) for film in films.values()]
 
-    OUTPUT_PATH.write_text(
-        json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-
     total_logs = sum(len(f["Logs"]) for f in entries)
     rewatched = sum(1 for f in entries if len(f["Logs"]) > 1)
     no_uri = sum(1 for f in entries if not f["LetterboxdURI"])
-    print(f"Wrote {len(entries)} films to {OUTPUT_PATH}")
-    print(f"  {total_logs} dated logs; {rewatched} films have more than one log (rewatches)")
-    print(f"  {diary_only_count} films appear only in a diary file (not in ratings.csv)")
-    print(f"  {no_uri} films have no Letterboxd link")
+    log(f"{len(entries)} films in the export")
+    log(f"  {total_logs} dated logs; {rewatched} films have more than one log (rewatches)")
+    log(f"  {diary_only_count} films appear only in a diary file (not in ratings.csv)")
+    log(f"  {no_uri} films have no Letterboxd link")
+    return entries
+
+
+def write_movie_list(entries: list[dict], path: Path = OUTPUT_PATH) -> None:
+    """Save the entries as MovieList.json (database.py reads it next)."""
+    path.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def main() -> None:
+    """Command line: build MovieList.json from the newest export."""
+    folder = newest_export()
+    if folder is None:
+        sys.exit(
+            f"No Letterboxd export found in {EXPORTS_FOLDER}. Unzip one into its own "
+            "folder there, or use File > Import Letterboxd Data in the app."
+        )
+    print(f"Using the newest export: {folder.name}")
+    try:
+        write_movie_list(build_movie_list(folder))
+    except BadExportError as error:
+        sys.exit(str(error))
+    print(f"Wrote {OUTPUT_PATH}")
 
 
 if __name__ == "__main__":

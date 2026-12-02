@@ -24,9 +24,10 @@ Tables:
 
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
-from config import DB_PATH, MOVIE_LIST_PATH as JSON_PATH
+from config import BACKUPS_DIR, DB_PATH, MOVIE_LIST_PATH as JSON_PATH
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS movies (
@@ -120,8 +121,12 @@ def load_films(conn, films):
             (title, year),
         ).fetchone()[0]
 
+        # COALESCE(new, old) keeps the saved Letterboxd link when the export
+        # has none. That happens when Letterboxd removes a film's page: the
+        # film moves to orphaned/diary.csv, which has no link column.
         conn.execute(
-            "UPDATE movies SET source = ?, rating = ?, letterboxd_url = ?, watchlist_added = ? "
+            "UPDATE movies SET source = ?, rating = ?, "
+            "letterboxd_url = COALESCE(?, letterboxd_url), watchlist_added = ? "
             "WHERE id = ?",
             (
                 ", ".join(film.get("Sources", [])) or None,
@@ -148,27 +153,66 @@ def load_films(conn, films):
             )
 
 
-def main():
-    with open(JSON_PATH, encoding="utf-8-sig") as f:
+def backup_database(reason, db_path=DB_PATH):
+    """Copy movies.db into data/backups/ and return the copy's path.
+
+    Named like movies-2026-12-02_1530-before-import.db, so they sort by
+    date. Uses SQLite's own backup feature rather than copying the file,
+    because that's safe even while the app has the database open.
+    Returns None if there's no database yet (nothing to back up).
+    """
+    if not Path(db_path).exists():
+        return None
+    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    target = BACKUPS_DIR / f"movies-{stamp}-{reason}.db"
+    number = 2
+    while target.exists():  # never overwrite an earlier backup
+        target = BACKUPS_DIR / f"movies-{stamp}-{reason}-{number}.db"
+        number += 1
+    source = sqlite3.connect(db_path)
+    copy = sqlite3.connect(target)
+    try:
+        source.backup(copy)
+    finally:
+        copy.close()
+        source.close()
+    return target
+
+
+def load_movie_list(db_path=DB_PATH, json_path=JSON_PATH):
+    """Create/upgrade the database and load MovieList.json into it.
+
+    Returns a dict: movies and logs (totals now in the database) and
+    new_ids (ids of the films that weren't in the database before, so the
+    app can search the drives for just those).
+    """
+    with open(json_path, encoding="utf-8-sig") as f:
         films = json.load(f)
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(SCHEMA)
-    ensure_columns(conn, "movies", MOVIE_COLUMNS_ADDED_LATER)
-
     try:
-        load_films(conn, films)
-        conn.commit()  # all-or-nothing: a failure leaves the old data intact
-    except Exception:
-        conn.rollback()
+        conn.executescript(SCHEMA)
+        ensure_columns(conn, "movies", MOVIE_COLUMNS_ADDED_LATER)
+        existing = {row[0] for row in conn.execute("SELECT id FROM movies")}
+        try:
+            load_films(conn, films)
+            conn.commit()  # all-or-nothing: a failure leaves the old data intact
+        except Exception:
+            conn.rollback()
+            raise
+        all_ids = {row[0] for row in conn.execute("SELECT id FROM movies")}
+        log_count = conn.execute("SELECT COUNT(*) FROM watch_logs").fetchone()[0]
+    finally:
         conn.close()
-        raise
+    return {"movies": len(all_ids), "logs": log_count, "new_ids": sorted(all_ids - existing)}
 
-    movie_count = conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]
-    log_count = conn.execute("SELECT COUNT(*) FROM watch_logs").fetchone()[0]
-    print(f"{movie_count} movies and {log_count} dated logs in database")
-    conn.close()
+
+def main():
+    summary = load_movie_list()
+    print(f"{summary['movies']} movies and {summary['logs']} dated logs in database "
+          f"({len(summary['new_ids'])} new)")
 
 
 # Only when run directly (python database.py); importing it does nothing.
