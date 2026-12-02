@@ -17,6 +17,7 @@ call these functions later.
 
 import csv
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -50,6 +51,75 @@ def es_path():
             "of es.exe (Everything's command-line tool); see config_example.json."
         )
     return _es_path
+
+
+def forget_es_path():
+    """Drop the remembered es.exe location (setup just saved a new one)."""
+    global _es_path
+    _es_path = None
+
+
+# Where es.exe usually ends up. It isn't part of Everything's installer:
+# it's a separate download ("ES" command-line interface) that people tend
+# to unzip into Everything's own folder. Environment variables are used
+# instead of fixed paths, so this works whatever drive Windows is on.
+ES_DOWNLOAD_URL = "https://www.voidtools.com/downloads/#cli"
+
+
+def find_es_candidates():
+    """Likely es.exe locations that exist on this computer, best first."""
+    places = []
+    configured = load_config().get("es_path") if CONFIG_PATH.exists() else None
+    if configured:
+        places.append(Path(configured))
+    on_path = shutil.which("es.exe")
+    if on_path:
+        places.append(Path(on_path))
+    for variable in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        folder = os.environ.get(variable)
+        if folder:
+            places.append(Path(folder) / "Everything" / "es.exe")
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        places.append(Path(local) / "Programs" / "Everything" / "es.exe")
+    places.append(Path(__file__).parent / "es.exe")  # next to the program
+    # The voidtools download is a zip named like ES-1.1.0.30.x64.zip, and
+    # unzipping it in Downloads gives Downloads\ES-1.1.0.30.x64\es.exe.
+    places.extend(sorted((Path.home() / "Downloads").glob("ES*/es.exe"), reverse=True))
+
+    found = []
+    for place in places:
+        if place.is_file() and place.resolve() not in [p.resolve() for p in found]:
+            found.append(place)
+    return found
+
+
+def check_es(path):
+    """Test an es.exe: returns (ok, message) for the setup window.
+
+    `-get-everything-version` asks the running Everything app for its
+    version. It only succeeds when es.exe can reach Everything, so one
+    call checks both "is this es.exe?" and "is Everything running?".
+    """
+    path = Path(path)
+    if not path.is_file():
+        return False, "No file at that location."
+    if path.name.lower() != "es.exe":
+        return False, "That isn't es.exe (Everything's command-line tool)."
+    try:
+        completed = subprocess.run(
+            [str(path), "-get-everything-version"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"es.exe couldn't be run: {error}"
+    version = completed.stdout.strip()
+    if completed.returncode != 0 or not version:
+        return False, (
+            "es.exe works, but Everything doesn't seem to be running. "
+            "Start Everything (it can sit in the system tray) and test again."
+        )
+    return True, f"Connected to Everything {version}."
 
 # Video file types to look for (same list as the PowerShell config).
 EXTENSIONS = ["mkv", "mp4", "avi", "wmv"]

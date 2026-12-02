@@ -8,12 +8,15 @@ Two jobs:
    through every module. All of it sits in data/, which is gitignored
    (it holds your file paths, your Letterboxd history and hand-made work).
 
-2. Loading config.json: your settings, including secrets such as the Plex
-   token, so it stays OUT of git (it's in .gitignore). The checked-in
-   template is config_example.json.
+2. Loading and saving config.json: your settings, including secrets such
+   as the Plex token, so it stays OUT of git (it's in .gitignore). The
+   setup window (File > Setup) writes it; the checked-in template is
+   config_example.json.
 """
 
 import json
+import os
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -21,7 +24,7 @@ CONFIG_PATH = HERE / "config.json"
 
 DATA_DIR = HERE / "data"
 DB_PATH = DATA_DIR / "movies.db"                  # the library: holds hand-made work, back it up
-BACKUPS_DIR = DATA_DIR / "backups"                # copies of movies.db
+BACKUPS_DIR = DATA_DIR / "backups"                # copies of movies.db and config.json
 MOVIE_LIST_PATH = DATA_DIR / "MovieList.json"     # movie_list_export.py -> database.py
 UI_SETTINGS_PATH = DATA_DIR / "ui_settings.json"  # the window's saved layout (settings.py)
 EXPORTS_FOLDER = DATA_DIR / "letterboxd-exports"  # unzip each Letterboxd export in here
@@ -33,13 +36,50 @@ DATA_DIR.mkdir(exist_ok=True)
 
 
 def load_config():
-    """Read config.json and return its contents as a dict."""
+    """Read config.json and return its contents as a dict.
+
+    A missing config.json gives an empty dict rather than an error: on a
+    fresh install the setup window runs first and creates it. Code that
+    needs a particular setting checks for it and explains what's missing.
+    """
     if not CONFIG_PATH.exists():
-        raise SystemExit(
-            "config.json not found. Copy config_example.json to config.json "
-            "and fill in your values."
-        )
+        return {}
     # utf-8-sig tolerates a leading BOM (invisible marker) that some
     # Windows editors add to the start of the file.
     with open(CONFIG_PATH, encoding="utf-8-sig") as f:
         return json.load(f)
+
+
+def save_config(changes):
+    """Update config.json with `changes` (a dict) and return the new config.
+
+    Only the keys in `changes` are touched; every other key already in the
+    file is kept, including ones this version of the app doesn't know
+    about. The old file is copied to data/backups/ first, because it holds
+    things that are a nuisance to get back (like the Plex token).
+
+    The new file is written next to the old one and then swapped in, so a
+    crash halfway through can't leave a half-written config.json.
+    """
+    config = load_config()
+    if CONFIG_PATH.exists():
+        BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        backup = BACKUPS_DIR / f"config-{stamp}.json"
+        number = 2
+        while backup.exists():  # never overwrite an earlier backup
+            backup = BACKUPS_DIR / f"config-{stamp}-{number}.json"
+            number += 1
+        backup.write_bytes(CONFIG_PATH.read_bytes())
+
+    config.update(changes)
+    temporary = CONFIG_PATH.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, CONFIG_PATH)  # the swap: all or nothing
+    return config
+
+
+def needs_setup():
+    """True when the setup window should open before the main window:
+    no config.json yet (a fresh install), or no database to show."""
+    return not CONFIG_PATH.exists() or not DB_PATH.exists()

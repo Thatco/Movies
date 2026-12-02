@@ -99,15 +99,22 @@ def run_remote_refresh(db_path=DB_PATH, progress=None, log=print, interactive=Fa
     """Fetch every server's list and store the matches. Returns a summary.
 
     Raises RuntimeError if no server data (live or cached) is available.
+    The summary's "library_choices" lists servers (LibraryChoiceNeeded) whose
+    movie library has to be picked before they can be checked live.
     The app calls this from its "Refresh Plex" button; main() below calls
     it from the command line (with interactive=True).
     """
     # Do the network part BEFORE touching the database, so a failure here
     # can't leave anything half-updated.
+    # Servers whose movie library still has to be picked land here (only
+    # when interactive=False); the app asks about them afterwards.
+    choices_needed = []
     remote_movies = get_remote_movies(
-        interactive=interactive, progress=progress, log=log
+        interactive=interactive, progress=progress, log=log, choices_needed=choices_needed
     )
     if not remote_movies:
+        if choices_needed:
+            return {"servers": 0, "matches": 0, "library_choices": choices_needed}
         raise RuntimeError("No remote server data available (live or cached). Nothing updated.")
     index = build_index(remote_movies)
 
@@ -149,7 +156,7 @@ def run_remote_refresh(db_path=DB_PATH, progress=None, log=print, interactive=Fa
     finally:
         conn.close()
 
-    return {"servers": len(remote_movies), "matches": matches}
+    return {"servers": len(remote_movies), "matches": matches, "library_choices": choices_needed}
 
 
 def main():

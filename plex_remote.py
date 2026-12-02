@@ -51,6 +51,45 @@ def _get_json(url, token, client_id, params=None, timeout=REQUEST_TIMEOUT):
     return response.json()
 
 
+class LibraryChoiceNeeded(RuntimeError):
+    """A server has several movie libraries and none has been picked yet.
+
+    Carries the choices so a window can ask (see save_library_choice).
+    It's a RuntimeError, so older code that just shows the message still works.
+    """
+
+    def __init__(self, server_name, libraries):
+        super().__init__(
+            f"'{server_name}' has several movie libraries and none is chosen yet."
+        )
+        self.server_name = server_name
+        self.libraries = [(lib["key"], lib["title"]) for lib in libraries]  # (key, name)
+
+
+def cache_folder_for(config):
+    """data/remote_cache unless config.json names another folder
+    (relative to the project folder, or absolute)."""
+    folder = config.get("remote_cache_folder")
+    return HERE / folder if folder else REMOTE_CACHE_DIR
+
+
+def save_library_choice(server_name, key, config=None):
+    """Remember which movie library to use on a server (library_defaults.json)."""
+    path = cache_folder_for(config if config is not None else load_config()) / "library_defaults.json"
+    defaults = _load_library_defaults(path)
+    defaults[server_name] = key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(defaults, indent=2), encoding="utf-8")
+
+
+def check_plex_config(config):
+    """Raise a clear error if Plex hasn't been set up in config.json."""
+    if not config.get("plex_account_token") or not config.get("plex_client_identifier"):
+        raise RuntimeError("Plex isn't set up yet. Use File > Setup to sign in to Plex.")
+    if not config.get("friend_server_names"):
+        raise RuntimeError("No Plex servers are chosen yet. Use File > Setup to pick them.")
+
+
 def _load_library_defaults(path):
     """Read the saved {server name: library key} map (empty if none yet)."""
     if path.exists():
@@ -75,10 +114,8 @@ def _choose_library(server_name, libraries, defaults_path, interactive=True):
         return libraries[0]["key"]
 
     if not interactive:
-        raise RuntimeError(
-            f"'{server_name}' has several movie libraries and none is chosen yet. "
-            "Run `python plex_remote.py` once in a terminal to pick one."
-        )
+        # The app catches this and asks with a small window instead.
+        raise LibraryChoiceNeeded(server_name, libraries)
 
     # Several movie libraries: ask once, then remember the answer.
     while True:
@@ -166,19 +203,21 @@ def _fetch_live(server_name, config, cache_folder, peek=False, interactive=True)
     return [{"title": m["title"], "year": m.get("year")} for m in raw_movies]
 
 
-def get_remote_movies(config=None, peek=False, interactive=True, progress=None, log=print):
+def get_remote_movies(config=None, peek=False, interactive=True, progress=None, log=print,
+                      choices_needed=None):
     """Return {server_name: [{"title", "year"}, ...]} for every friend server.
 
-    interactive : may ask you (in the terminal) which library to use.
-    progress    optional function(done, total, message) for progress updates.
-    log         function that receives notes about problems (default: print).
-                The app passes its own so notes can be shown in a window.
+    interactive    : may ask you (in the terminal) which library to use.
+    progress       optional function(done, total, message) for progress updates.
+    log            function that receives notes about problems (default: print).
+                   The app passes its own so notes can be shown in a window.
+    choices_needed optional list; each server that needs a library picked
+                   (non-interactive runs) is added to it as a
+                   LibraryChoiceNeeded, so the app can ask afterwards.
     """
     config = config or load_config()
-    # data/remote_cache unless config.json names another folder
-    # (relative to the project folder, or absolute).
-    folder = config.get("remote_cache_folder")
-    cache_folder = HERE / folder if folder else REMOTE_CACHE_DIR
+    check_plex_config(config)
+    cache_folder = cache_folder_for(config)
     cache_folder.mkdir(parents=True, exist_ok=True)
 
     server_names = config["friend_server_names"]
@@ -192,6 +231,13 @@ def get_remote_movies(config=None, peek=False, interactive=True, progress=None, 
             # Refresh the cache so a future outage has something recent.
             cache_file.write_text(json.dumps(movies, ensure_ascii=False), encoding="utf-8")
             print(f"Live-checked '{server_name}': {len(movies)} movies.")
+        except LibraryChoiceNeeded as needed:
+            if choices_needed is None:
+                raise
+            choices_needed.append(needed)  # asked about after the refresh
+            if not cache_file.exists():
+                continue
+            movies = json.loads(cache_file.read_text(encoding="utf-8"))
         except Exception as error:
             log(f"Live check of '{server_name}' failed ({error}) - trying the cached list.")
             if not cache_file.exists():

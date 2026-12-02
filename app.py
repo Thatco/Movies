@@ -49,6 +49,9 @@ Keys (with file rows selected in the list):
                selected movie(s), e.g. right after adding a file (any row
                under a movie counts as that movie)
 
+On a fresh install (no config.json or no movies.db) the setup window
+(setup_wizard.py) opens first; File > Setup reopens it.
+
 Run with:  python app.py
 Requires:  python -m pip install PySide6
 """
@@ -56,14 +59,12 @@ Requires:  python -m pip install PySide6
 import sqlite3
 import subprocess
 import sys
-import threading
 from pathlib import Path, PureWindowsPath
 from urllib.parse import quote_plus
 
 from PySide6.QtCore import (
     QByteArray,
     QEvent,
-    QObject,
     QRect,
     QSize,
     Qt,
@@ -71,7 +72,6 @@ from PySide6.QtCore import (
     QTimer,
     QUrl,
     Signal,
-    Slot,
 )
 from PySide6.QtGui import (
     QAction,
@@ -119,8 +119,12 @@ from PySide6.QtWidgets import (
 import directors
 import links
 import queries
+import config
+import everything_search
 import scanner
+import setup_wizard
 from settings import load_settings, save_settings
+from tasks import TaskWorker
 
 from config import DB_PATH
 
@@ -318,34 +322,6 @@ class CollapsibleSection(QWidget):
             box.blockSignals(False)
         self._update_title()
         self.changed.emit()
-
-
-class TaskWorker(QObject):
-    """Runs one long task on a background thread so the window stays usable.
-
-    The task is a function(progress, note, cancel_event) -> result:
-      progress(done, total, message)  report how far along it is
-      note(text)                      pass back a message for the user
-      cancel_event                    a threading.Event; set when Cancel is clicked
-    The signals below carry its updates back to the window safely.
-    """
-
-    progress = Signal(int, int, str)
-    note = Signal(str)
-    finished = Signal(object, object)  # (result, error): one of them is None
-
-    def __init__(self, task):
-        super().__init__()
-        self.task = task
-        self.cancel_event = threading.Event()
-
-    @Slot()
-    def run(self):
-        try:
-            result = self.task(self.progress.emit, self.note.emit, self.cancel_event)
-            self.finished.emit(result, None)
-        except Exception as error:  # reported in a message box, not a crash
-            self.finished.emit(None, error)
 
 
 class LinkMovieDialog(QDialog):
@@ -1714,6 +1690,11 @@ class MainWindow(QMainWindow):
         )
         self.import_action.triggered.connect(self.import_letterboxd)
         file_menu.addAction(self.import_action)
+        file_menu.addSeparator()
+        self.setup_action = QAction("&Setup...", self)
+        self.setup_action.setToolTip("Everything, Letterboxd and Plex settings (sign in to Plex)")
+        self.setup_action.triggered.connect(self.open_setup)
+        file_menu.addAction(self.setup_action)
 
         # The same actions in a menu, for keyboard and screen-reader users.
         library_menu = self.menuBar().addMenu("&Library")
@@ -2093,6 +2074,27 @@ class MainWindow(QMainWindow):
         self._flash_status(
             f"Plex refresh finished: {summary['matches']} matches on {summary['servers']} servers."
         )
+        # A friend's server with several movie libraries: ask which one
+        # (remembered), then offer to check again with the answer.
+        choices = summary.get("library_choices")
+        if choices and setup_wizard.ask_library_choices(self, choices):
+            answer = QMessageBox.question(
+                self, "Refresh Plex", "Check the Plex servers again with that library?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+            )
+            if answer == QMessageBox.Yes:
+                self.refresh_plex()
+
+    def open_setup(self):
+        """File > Setup: the setup window, with the current settings filled in."""
+        if self._thread is not None:
+            self._flash_status("Wait for the current task to finish first.")
+            return
+        wizard = setup_wizard.SetupWizard(self, first_run=False)
+        if wizard.exec():
+            everything_search.forget_es_path()  # es.exe may have moved
+            self._after_data_change()
+            self.check_merges()
 
     def _after_data_change(self):
         """New data is in the database: rebuild the sidebar and the list."""
@@ -2124,6 +2126,7 @@ class MainWindow(QMainWindow):
         self.find_links_action.setEnabled(not running)
         self.refresh_selected_action.setEnabled(not running)
         self.import_action.setEnabled(not running)
+        self.setup_action.setEnabled(not running)
         self.task_label.setText(f"{self._task_text}..." if running else "")
         self.task_progress.setRange(0, 0)  # "busy" animation until real numbers arrive
         for widget in (self.task_label, self.task_progress, self.cancel_button):
@@ -2871,8 +2874,14 @@ def reveal_in_file_manager(path):
 
 
 def main():
-    if not DB_PATH.exists():
-        sys.exit("movies.db not found. Run database.py and scanner.py first.")
+    app = QApplication(sys.argv)
+
+    # A fresh install (no config.json) or no library yet: the setup window
+    # comes first. Cancelling it simply quits; nothing was saved.
+    if config.needs_setup():
+        wizard = setup_wizard.SetupWizard(first_run=True)
+        if not wizard.exec() or not DB_PATH.exists():
+            sys.exit(0)
 
     # Create the confirmation tables if an older movies.db doesn't have
     # them yet (nothing else is touched), then open the connection the UI
@@ -2881,7 +2890,6 @@ def main():
     links.ensure_database(DB_PATH)
     conn = sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True)
 
-    app = QApplication(sys.argv)
     window = MainWindow(conn)
     window.resize(1250, 800)
     window.show()

@@ -75,6 +75,24 @@ def _free_folder(name):
     return target
 
 
+def check_export(source) -> None:
+    """Quick look (nothing is unpacked or copied): raise BadExportError if
+    `source` can't be a Letterboxd export. The setup window uses this so a
+    wrong file is caught as soon as it's chosen, not at the very end."""
+    source = Path(source)
+    if source.suffix.lower() == ".zip":
+        try:
+            with zipfile.ZipFile(source) as archive:
+                if not any(Path(n).name == "ratings.csv" for n in archive.namelist()):
+                    raise BadExportError(f"{source.name} has no ratings.csv in it.")
+        except zipfile.BadZipFile:
+            raise BadExportError(f"{source.name} isn't a readable zip file.") from None
+        return
+    folder = source.parent if source.name.lower() == "ratings.csv" else source
+    if not (folder / "ratings.csv").is_file():
+        raise BadExportError(f"No ratings.csv found in {folder}.")
+
+
 def import_export(source) -> Path:
     """Put a Letterboxd export into EXPORTS_FOLDER and return its folder.
 
