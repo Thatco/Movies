@@ -202,6 +202,43 @@ UNMATCHED_SORTS = {
 
 DEFAULT_SORT = ("title", False)
 
+
+# Library > Manually Added Movies has its own flat list and columns. Each
+# row is a ManualRow: the movie (links.ManualMovie) plus the status text the
+# window shows for it. Same rule shape and blank handling as above.
+@dataclass
+class ManualRow:
+    movie: object  # links.ManualMovie
+    status: str
+
+
+MANUAL_SORTS = {
+    "title": (lambda r: r.movie.title.casefold(), False),
+    "year": (lambda r: r.movie.year, True),
+    "director": (
+        lambda r: (r.movie.directors.casefold(), r.movie.year or 0) if r.movie.directors else None,
+        False,
+    ),
+    # A movie with no confirmed files shows an empty cell, so it counts as
+    # blank (last) rather than as 0.
+    "files": (lambda r: r.movie.files or None, True),
+    "status": (lambda r: r.status.casefold(), False),
+    # ISO date-times sort correctly as text.
+    "added": (lambda r: r.movie.added_at, True),
+}
+# Newest-added first: the order this list had before it was sortable.
+DEFAULT_MANUAL_SORT = ("added", True)
+
+
+def sort_manual_rows(rows, column, descending):
+    """Sort ManualRows by a MANUAL_SORTS column (unknown column = default).
+    Title order first, so ties stay alphabetical (see _sorted_blanks_last)."""
+    if column not in MANUAL_SORTS:
+        column, descending = DEFAULT_MANUAL_SORT
+    rule, _ = MANUAL_SORTS[column]
+    rows = sorted(rows, key=lambda r: r.movie.title.casefold())
+    return _sorted_blanks_last(rows, rule, descending)
+
 # The old Sort dropdown's choices, so a saved choice carries over.
 OLD_SORT_NAMES = {
     "Title (A-Z)": ("title", False),

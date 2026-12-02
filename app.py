@@ -59,6 +59,7 @@ Requires:  python -m pip install PySide6
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from urllib.parse import quote_plus
 
@@ -563,6 +564,26 @@ class AddMovieDialog(QDialog):
         )
 
 
+# Manually Added Movies: which sort (a queries.MANUAL_SORTS key) each
+# column's header click picks. Every column is sortable there.
+MANUAL_SORT_COLUMNS = {0: "title", 1: "year", 2: "director", 3: "files", 4: "status", 5: "added"}
+
+
+def local_date(utc_text):
+    """'2026-12-02 04:30:00' (UTC, as SQLite stores it) -> your local date.
+
+    Shown as a local date because a movie added on an evening in, say, New
+    York is already "tomorrow" in UTC. Returns (date, full local time).
+    """
+    if not utc_text:
+        return "", ""
+    try:
+        moment = datetime.fromisoformat(utc_text).replace(tzinfo=timezone.utc).astimezone()
+    except ValueError:
+        return utc_text, utc_text  # not the format we expect: show it as is
+    return moment.strftime("%Y-%m-%d"), moment.strftime("%Y-%m-%d %H:%M")
+
+
 class ManualMoviesDialog(QDialog):
     """The Manually Added Movies list, with merge review.
 
@@ -576,10 +597,18 @@ class ManualMoviesDialog(QDialog):
         super().__init__(window)
         self.window_ = window
         self.setWindowTitle("Manually Added Movies")
+        self._widths_set = False
 
         self.movies = QTreeWidget()
-        self.movies.setHeaderLabels(["Title", "Year", "Director", "Files", "Status"])
+        self.movies.setHeaderLabels(["Title", "Year", "Director", "Files", "Status", "Added"])
         self.movies.setRootIsDecorated(False)
+        # Click a header to sort, again to reverse, like the main list. Qt's
+        # own sorting stays off (it compares the shown text, so "10" files
+        # would land before "9"); queries.sort_manual_rows sorts real values.
+        header = self.movies.header()
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.sectionClicked.connect(self._on_header_clicked)
         self.movies.setSelectionMode(QTreeWidget.ExtendedSelection)
         self.movies.header().setSectionResizeMode(QHeaderView.Interactive)
         self.movies.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -623,7 +652,7 @@ class ManualMoviesDialog(QDialog):
         ))
         layout.addWidget(self.merges, stretch=1)
         layout.addLayout(merge_buttons)
-        self.resize(720, 560)
+        self.resize(800, 560)
         self.reload()
 
     def reload(self):
@@ -632,7 +661,7 @@ class ManualMoviesDialog(QDialog):
         candidates = links.find_merge_candidates(conn, include_declined=True)
         duplicate_of = {c.manual_id: c for c in candidates}
 
-        self.movies.clear()
+        self.rows = []
         for movie in manual:
             if movie.in_list:
                 status = "Now in your Letterboxd list"
@@ -641,15 +670,12 @@ class ManualMoviesDialog(QDialog):
                 status = f"Possible duplicate of {other.target_title} ({other.target_year or '?'})"
             else:
                 status = "Added manually"
-            item = QTreeWidgetItem([
-                movie.title, str(movie.year or ""), movie.directors or "",
-                str(movie.files) if movie.files else "", status,
-            ])
-            item.setData(0, Qt.UserRole, movie.movie_id)
-            item.setData(0, Qt.UserRole + 1, movie)  # full details, for Edit
-            self.movies.addTopLevelItem(item)
-        for column, width in enumerate((230, 55, 150, 45, 220)):
-            self.movies.setColumnWidth(column, width)
+            self.rows.append(queries.ManualRow(movie, status))
+        self._fill_movies()
+        if not self._widths_set:  # only once, so a reload keeps your widths
+            for column, width in enumerate((220, 50, 140, 45, 200, 85)):
+                self.movies.setColumnWidth(column, width)
+            self._widths_set = True
 
         self.merges.clear()
         for c in candidates:
@@ -667,6 +693,50 @@ class ManualMoviesDialog(QDialog):
         self.merge_all_button.setEnabled(has_merges)
         self.remove_button.setEnabled(bool(manual))
         self._update_edit_button()
+
+    def _fill_movies(self):
+        """Show self.rows in the window's current sort order, keeping the
+        same movies selected (so sorting never loses your selection)."""
+        selected = {item.data(0, Qt.UserRole) for item in self.movies.selectedItems()}
+        column, descending = self.window_.manual_sort
+        self.movies.clear()
+        for row in queries.sort_manual_rows(self.rows, column, descending):
+            movie = row.movie
+            added, added_full = local_date(movie.added_at)
+            item = QTreeWidgetItem([
+                movie.title, str(movie.year or ""), movie.directors or "",
+                str(movie.files) if movie.files else "", row.status, added,
+            ])
+            item.setToolTip(5, f"Added {added_full}" if added_full else "")
+            item.setData(0, Qt.UserRole, movie.movie_id)
+            item.setData(0, Qt.UserRole + 1, movie)  # full details, for Edit
+            self.movies.addTopLevelItem(item)
+            if movie.movie_id in selected:
+                item.setSelected(True)
+        self._show_sort_arrow()
+
+    def _on_header_clicked(self, column):
+        """First click: the column's natural direction (A-Z, newest, most
+        files...). Clicking the same column again reverses it."""
+        key = MANUAL_SORT_COLUMNS[column]
+        current, descending = self.window_.manual_sort
+        if key == current:
+            descending = not descending
+        else:
+            descending = queries.MANUAL_SORTS[key][1]
+        self.window_.manual_sort = (key, descending)
+        self.window_.schedule_save()  # remembered in ui_settings.json
+        self._fill_movies()
+
+    def _show_sort_arrow(self):
+        """Put the arrow on the sorted column (Qt moves it on every click by
+        itself, so it's set again after each sort)."""
+        key, descending = self.window_.manual_sort
+        column = next((c for c, k in MANUAL_SORT_COLUMNS.items() if k == key), 5)
+        header = self.movies.header()
+        header.blockSignals(True)  # setting the arrow isn't a click
+        header.setSortIndicator(column, Qt.DescendingOrder if descending else Qt.AscendingOrder)
+        header.blockSignals(False)
 
     def _editable_selection(self):
         """The selected movie's details if exactly one editable movie is
@@ -898,6 +968,7 @@ class MainWindow(QMainWindow):
         self._task_notes = []
         self.last_scan_seconds = None  # how long the last rescan took
         self.results = []              # the movies currently listed (for auto-confirm)
+        self.manual_sort = queries.DEFAULT_MANUAL_SORT  # Manually Added Movies' sort
         self._header_restored = False  # True if saved column widths were loaded
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
@@ -1151,6 +1222,7 @@ class MainWindow(QMainWindow):
             "geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
             "splitter": self.splitter.sizes(),
             "sort": {"column": self.sort_column, "descending": self.sort_descending},
+            "manual_sort": {"column": self.manual_sort[0], "descending": self.manual_sort[1]},
             "scope": self.scope_key(),
             # Column widths and order, packed as text for the JSON file.
             "header": bytes(self.tree.header().saveState().toBase64()).decode("ascii"),
@@ -1186,6 +1258,11 @@ class MainWindow(QMainWindow):
         known = (*queries.MOVIE_SORTS, *queries.UNMATCHED_SORTS)
         if sort and sort[0] in known and isinstance(sort[1], bool):
             self.sort_column, self.sort_descending = sort
+
+        manual_sort = saved.get("manual_sort")
+        if (isinstance(manual_sort, dict) and manual_sort.get("column") in queries.MANUAL_SORTS
+                and isinstance(manual_sort.get("descending"), bool)):
+            self.manual_sort = (manual_sort["column"], manual_sort["descending"])
 
         scope = saved.get("scope")
         if scope in self.scope_keys:

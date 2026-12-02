@@ -586,22 +586,24 @@ class ManualMovie:
     url: str | None
     in_list: bool    # True once your Letterboxd export has filled it in
     files: int       # confirmed files attached to it
+    added_at: str | None = None  # when you added it, UTC "YYYY-MM-DD HH:MM:SS"
 
 
 def list_manual_movies(conn):
     """Every manually added movie, newest first."""
     rows = conn.execute(
-        "SELECT m.id, m.title, m.year, m.directors, mm.letterboxd_url "
+        "SELECT m.id, m.title, m.year, m.directors, mm.letterboxd_url, mm.added_at "
         "FROM manual_movies mm JOIN movies m ON m.id = mm.movie_id "
         "ORDER BY mm.added_at DESC, m.title"
     ).fetchall()
     result = []
-    for movie_id, title, year, directors, url in rows:
+    for movie_id, title, year, directors, url, added_at in rows:
         files = conn.execute(
             "SELECT COUNT(*) FROM confirmed_links WHERE movie_id = ?", (movie_id,)
         ).fetchone()[0]
         result.append(ManualMovie(
-            movie_id, title, year, directors, url, _in_letterboxd_list(conn, movie_id), files
+            movie_id, title, year, directors, url, _in_letterboxd_list(conn, movie_id), files,
+            added_at,
         ))
     return result
 
