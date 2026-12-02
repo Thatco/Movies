@@ -38,7 +38,7 @@ import requests
 
 PLEX_TV = "https://plex.tv/api/v2"
 AUTH_APP = "https://app.plex.tv/auth#?"
-PRODUCT = "MovieSearch"  # the name Plex shows on its sign-in page and in Authorized Devices
+PRODUCT = "Bridge"  # the name Plex shows on its sign-in page and in Authorized Devices
 
 # Plex's post suggests checking once per second; every 2 s is gentler and
 # still feels instant. Give up after 10 minutes: by then the user has
@@ -58,10 +58,10 @@ class PlexRefused(Exception):
 
 def new_client_identifier():
     """A fresh id for this install. Plex asks each app install to send the
-    same id every time (it's how your account lists MovieSearch under
+    same id every time (it's how your account lists Bridge under
     Authorized Devices); a random UUID is what Plex's docs suggest. The
     setup window saves it in config.json as plex_client_identifier."""
-    return f"moviesearch-{uuid.uuid4()}"
+    return f"bridge-{uuid.uuid4()}"
 
 
 def _headers(client_id, token=None):

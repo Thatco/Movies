@@ -79,7 +79,7 @@ def ask_library_choices(parent, choices):
         name, ok = QInputDialog.getItem(
             parent, "Choose a movie library",
             f"'{needed.server_name}' has several movie libraries.\n"
-            "Which one should MovieSearch check? (Remembered from now on.)",
+            "Which one should Bridge check? (Remembered from now on.)",
             names, 0, False,
         )
         if ok:
@@ -95,11 +95,11 @@ def ask_library_choices(parent, choices):
 class WelcomePage(QWizardPage):
     def __init__(self, first_run):
         super().__init__()
-        self.setTitle("Welcome to MovieSearch" if first_run else "MovieSearch setup")
+        self.setTitle("Welcome to Bridge" if first_run else "Bridge setup")
         layout = QVBoxLayout(self)
         if first_run:
             intro = (
-                "MovieSearch matches your Letterboxd films to the movie files on your "
+                "Bridge matches your Letterboxd films to the movie files on your "
                 "drives (and, optionally, on friends' Plex servers). A few steps get it "
                 "ready:"
             )
@@ -112,7 +112,7 @@ class WelcomePage(QWizardPage):
         layout.addWidget(_label(
             "<ul>"
             "<li><b>Everything</b> (voidtools) installed and running, plus its "
-            "command-line tool <b>es.exe</b>: MovieSearch uses it to find files "
+            "command-line tool <b>es.exe</b>: Bridge uses it to find files "
             "instantly.</li>"
             "<li>Your <b>Letterboxd export</b>: the .zip from "
             f"<a href='{LETTERBOXD_EXPORT_PAGE}'>Letterboxd's Settings &gt; Data</a> "
@@ -130,7 +130,7 @@ class EverythingPage(QWizardPage):
     def __init__(self):
         super().__init__()
         self.setTitle("Everything")
-        self.setSubTitle("MovieSearch searches your drives through Everything's es.exe.")
+        self.setSubTitle("Bridge searches your drives through Everything's es.exe.")
         self.passed_path = None  # the path that last passed the test
 
         self.path_box = QLineEdit()
@@ -286,9 +286,9 @@ class PlexPage(QWizardPage):
         layout = QVBoxLayout(self)
         layout.addWidget(_label(
             "<b>Sign in with Plex</b> opens Plex's own sign-in page in your browser. "
-            "Your password goes only to Plex; MovieSearch receives a sign-in token, "
+            "Your password goes only to Plex; Bridge receives a sign-in token, "
             "saved in config.json on this computer. It appears in your Plex account "
-            "under <i>Authorized Devices</i> as \"MovieSearch\", where you can remove "
+            "under <i>Authorized Devices</i> as \"Bridge\", where you can remove "
             "it at any time."
         ))
         layout.addLayout(row)
@@ -347,7 +347,7 @@ class PlexPage(QWizardPage):
 
     def _open_sign_in_page(self, url):
         webbrowser.open(url)
-        self.status.setText("Waiting for you to approve MovieSearch in the browser...")
+        self.status.setText("Waiting for you to approve Bridge in the browser...")
         self.link.setText(f"No browser window? <a href='{url}'>Open Plex's sign-in page</a>.")
 
     def _cancel(self):
@@ -587,7 +587,7 @@ class FinishPage(QWizardPage):
             plex = result["plex"]
             lines.append(f"Plex: {plex['matches']} films found on {plex['servers']} server(s).")
         lines.extend(self.notes)
-        lines.append("Click Finish to open MovieSearch.")
+        lines.append("Click Finish to open Bridge.")
         return "\n".join(lines)
 
     def isComplete(self):
@@ -606,7 +606,7 @@ class SetupWizard(QWizard):
 
     def __init__(self, parent=None, first_run=True):
         super().__init__(parent)
-        self.setWindowTitle("MovieSearch setup")
+        self.setWindowTitle("Bridge setup")
         self.setMinimumSize(640, 500)
         self.setOption(QWizard.NoBackButtonOnLastPage, True)
         self.saved = config.load_config()

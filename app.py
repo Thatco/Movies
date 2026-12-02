@@ -1,7 +1,8 @@
 """
 app.py
 
-The movie library window (PySide6 / Qt). Layout, following your sketch:
+Bridge's main window (PySide6 / Qt): your Letterboxd films, bridged to
+the files on your drives. Layout, following your sketch:
 
     +------------------------------------------------------+
     | Search box                                   Expand  |
@@ -944,7 +945,7 @@ class MainWindow(QMainWindow):
     def __init__(self, conn):
         super().__init__()
         self.conn = conn
-        self.setWindowTitle("Movie Library")
+        self.setWindowTitle("Bridge")
 
         # Refresh is debounced through this timer (see REFRESH_DELAY_MS).
         self.refresh_timer = QTimer(self)
@@ -2952,6 +2953,7 @@ def reveal_in_file_manager(path):
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("Bridge")  # the program's name, as Windows and Qt see it
 
     # A fresh install (no config.json) or no library yet: the setup window
     # comes first. Cancelling it simply quits; nothing was saved.
