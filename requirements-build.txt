@@ -1,0 +1,6 @@
+# Extra tools for building Bridge.exe (see build.py). Install into the
+# project's .venv, not your main Python:
+#   .venv\Scripts\python -m pip install -r requirements-build.txt
+-r requirements.txt
+pyinstaller
+pillow

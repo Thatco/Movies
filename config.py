@@ -16,11 +16,26 @@ Two jobs:
 
 import json
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
-HERE = Path(__file__).parent
+# The program's folder: config.json and data/ live here.
+# Running from source (python app.py) that's the folder this file is in.
+# Running as Bridge.exe, PyInstaller sets sys.frozen and puts this file in
+# a hidden _internal folder, so use the folder Bridge.exe itself is in;
+# that keeps your data next to the program, where you can see and copy it.
+if getattr(sys, "frozen", False):
+    HERE = Path(sys.executable).parent
+else:
+    HERE = Path(__file__).parent
 CONFIG_PATH = HERE / "config.json"
+
+# Files that ship with the program (the icon). These are committed to git,
+# unlike data/. In Bridge.exe, build.py copies assets/ into the hidden
+# _internal folder, which PyInstaller reports as sys._MEIPASS.
+ASSETS_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "assets"
+ICON_PATH = ASSETS_DIR / "bridge.ico"
 
 DATA_DIR = HERE / "data"
 DB_PATH = DATA_DIR / "movies.db"                  # the library: holds hand-made work, back it up

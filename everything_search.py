@@ -23,9 +23,15 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from config import CONFIG_PATH, load_config
+from config import CONFIG_PATH, HERE, load_config
 
 _es_path = None  # found once by es_path(), then reused
+
+# es.exe is a console program. Started from Bridge.exe (which has no
+# console window of its own), Windows would flash a black console window
+# for every search. CREATE_NO_WINDOW stops that. It only exists on Windows,
+# hence getattr with 0 ("no special flags") as the fallback.
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def es_path():
@@ -82,7 +88,7 @@ def find_es_candidates():
     local = os.environ.get("LOCALAPPDATA")
     if local:
         places.append(Path(local) / "Programs" / "Everything" / "es.exe")
-    places.append(Path(__file__).parent / "es.exe")  # next to the program
+    places.append(HERE / "es.exe")  # next to the program (or Bridge.exe)
     # The voidtools download is a zip named like ES-1.1.0.30.x64.zip, and
     # unzipping it in Downloads gives Downloads\ES-1.1.0.30.x64\es.exe.
     places.extend(sorted((Path.home() / "Downloads").glob("ES*/es.exe"), reverse=True))
@@ -110,6 +116,7 @@ def check_es(path):
         completed = subprocess.run(
             [str(path), "-get-everything-version"],
             capture_output=True, text=True, timeout=15,
+            creationflags=_NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         return False, f"es.exe couldn't be run: {error}"
@@ -169,6 +176,7 @@ def _run_es(words, whole_word):
         text=True,
         encoding="utf-8",
         errors="replace",  # never crash on an unexpected character
+        creationflags=_NO_WINDOW,
     )
 
     # When Everything is reachable, es.exe always prints at least the CSV

@@ -82,6 +82,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QIcon,
     QKeySequence,
     QPainter,
     QPen,
@@ -236,16 +237,20 @@ class CollapsibleSection(QWidget):
                 header.addWidget(button)
 
         # Body: the checkboxes (or any other widgets) live here.
-        self.content = QWidget()
+        # Created with `self` as its parent: a widget with NO parent is a
+        # separate window, so showing it before it joined the layout used
+        # to flash an empty window (just the title-bar buttons) in the
+        # middle of the screen at startup, once per open section.
+        self.content = QWidget(self)
         self.content_layout = QVBoxLayout(self.content)
         self.content_layout.setContentsMargins(18, 0, 0, 4)
-        self.content.setVisible(expanded)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addLayout(header)
         layout.addWidget(self.content)
+        self.content.setVisible(expanded)
 
         self.checkboxes = []   # list of (QCheckBox, data) pairs
         self.box_by_key = {}   # stable name -> QCheckBox, used for saving
@@ -2952,8 +2957,18 @@ def reveal_in_file_manager(path):
 
 
 def main():
+    if sys.platform == "win32":
+        # Run from source, the program is really python.exe, so Windows
+        # groups the window under Python's taskbar icon. Giving the process
+        # its own "AppUserModelID" makes the taskbar show Bridge's icon
+        # instead. (Bridge.exe gets its icon from the .exe file anyway.)
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Bridge")
+
     app = QApplication(sys.argv)
     app.setApplicationName("Bridge")  # the program's name, as Windows and Qt see it
+    # One call sets the icon of every window (main window, setup, dialogs).
+    app.setWindowIcon(QIcon(str(config.ICON_PATH)))
 
     # A fresh install (no config.json) or no library yet: the setup window
     # comes first. Cancelling it simply quits; nothing was saved.

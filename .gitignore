@@ -21,3 +21,7 @@ API call.ps1
 Output Text Files/
 Config Text Files/
 SEResults.txt
+
+# PyInstaller (build.py): its working folder and the finished Bridge.exe folder.
+build/
+dist/
