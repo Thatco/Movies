@@ -86,6 +86,7 @@ from PySide6.QtGui import (
     QKeySequence,
     QPainter,
     QPen,
+    QPixmap,
     QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -105,11 +106,13 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QProgressBar,
+    QProxyStyle,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSplitter,
     QStyle,
+    QStyleFactory,
     QTabBar,
     QToolBar,
     QToolButton,
@@ -191,8 +194,69 @@ MOVIE_ID_ROLE = Qt.UserRole + 5
 # Size of the toolbar icons at 100% zoom, in pixels.
 TOOLBAR_ICON_SIZE = 28
 
+# Menu bar items (File, Library, ...): space around the text, in pixels,
+# like the classic Windows menu bar (Notepad, Paint). Qt's Windows 11 style
+# makes them much taller and wider than other Windows programs.
+MENU_BAR_ITEM_PADDING_X = 7
+MENU_BAR_ITEM_PADDING_Y = 3
+
 # The search box text is this many times bigger than the normal UI text.
 SEARCH_FONT_SCALE = 1.5
+
+
+class CompactMenuBarStyle(QProxyStyle):
+    """The normal style, except menu bar items are sized like classic Windows.
+
+    A proxy style passes everything to the real style (so menus still look
+    and highlight natively) and only overrides what we ask: here, the size
+    of each menu bar item. That's gentler than a stylesheet, which would
+    replace the native drawing of the whole menu bar.
+    """
+
+    def sizeFromContents(self, contents_type, option, size, widget=None):
+        if contents_type == QStyle.CT_MenuBarItem and option is not None and option.text:
+            metrics = option.fontMetrics
+            # "&File": the & only marks the Alt+F underline, it isn't drawn.
+            text_width = metrics.horizontalAdvance(option.text.replace("&", ""))
+            return QSize(text_width + 2 * MENU_BAR_ITEM_PADDING_X,
+                         metrics.height() + 2 * MENU_BAR_ITEM_PADDING_Y)
+        return super().sizeFromContents(contents_type, option, size, widget)
+
+
+def page_with_magnifier_icon(style):
+    """Windows' blank-page icon with a magnifying glass on it (for Auto-Find).
+
+    Built from the same page picture "Link to Movie" uses, so the two
+    buttons line up and match at every zoom. (Qt's own "contents view"
+    picture has empty space around it, so it looked smaller and sat higher
+    than the Windows icons next to it.) One picture per size, so the glass
+    stays crisp from 16 px up to the largest zoom.
+    """
+    page = style.standardIcon(QStyle.SP_FileIcon)
+    icon = QIcon()
+    for size in (16, 20, 24, 32, 40, 48, 64, 96, 128, 256):
+        # devicePixelRatio 1.0: exactly size x size pixels, whatever the screen.
+        pixmap = page.pixmap(QSize(size, size), 1.0)
+        if pixmap.isNull():
+            pixmap = QPixmap(size, size)
+            pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        # The handle first, so the lens's rim covers its end.
+        handle = QPen(QColor("#4A4A4A"), max(2.0, size * 0.11))
+        handle.setCapStyle(Qt.RoundCap)
+        painter.setPen(handle)
+        painter.drawLine(int(size * 0.62), int(size * 0.66), int(size * 0.86), int(size * 0.90))
+        # The lens: light blue glass inside a blue rim.
+        rim = QPen(QColor("#1A6FD1"), max(1.5, size * 0.075))
+        painter.setPen(rim)
+        painter.setBrush(QColor(190, 222, 255, 220))
+        radius = size * 0.2
+        painter.drawEllipse(QRect(int(size * 0.5 - radius), int(size * 0.52 - radius),
+                                  int(radius * 2), int(radius * 2)))
+        painter.end()
+        icon.addPixmap(pixmap)
+    return icon
 
 
 class CollapsibleSection(QWidget):
@@ -1698,7 +1762,12 @@ class MainWindow(QMainWindow):
     # Toolbar and long-running tasks (rescan / refresh)
     # ------------------------------------------------------------------
     def _build_toolbar(self):
-        """Dolphin-style buttons: an icon with its name underneath."""
+        """Dolphin-style buttons: an icon with its name underneath.
+
+        Only the everyday buttons are on the toolbar. One-off jobs (Get
+        Directors, Confirm Strong / Basic) live in the Library and Confirm
+        menus instead, so the toolbar stays short.
+        """
         self.toolbar = QToolBar("Library")
         self.toolbar.setMovable(False)
         self.toolbar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
@@ -1713,26 +1782,22 @@ class MainWindow(QMainWindow):
         self.plex_action.setToolTip("Check your friends' Plex servers for your movies")
         self.plex_action.triggered.connect(self.refresh_plex)
 
-        self.directors_action = QAction(
-            style.standardIcon(QStyle.SP_FileDialogDetailedView), "Get Directors", self
-        )
+        # Menu-only actions have no icon: a tick beside a menu item reads as
+        # "this option is switched on", which these aren't.
+        self.directors_action = QAction("Get &Directors", self)
         self.directors_action.setToolTip(
             "Look up each movie's director(s) on Letterboxd (resumes where it left off)"
         )
         self.directors_action.triggered.connect(self.fetch_directors)
 
-        # Auto-confirm buttons (each one asks "are you sure?" first).
-        self.confirm_strong_action = QAction(
-            style.standardIcon(QStyle.SP_DialogApplyButton), "Confirm Strong", self
-        )
+        # Auto-confirm (each one asks "are you sure?" first).
+        self.confirm_strong_action = QAction("Confirm All &Strong Matches...", self)
         self.confirm_strong_action.setToolTip(
             "Confirm every Strong match that has exactly one candidate file"
         )
         self.confirm_strong_action.triggered.connect(lambda: self.auto_confirm("strong"))
 
-        self.confirm_basic_action = QAction(
-            style.standardIcon(QStyle.SP_DialogApplyButton), "Confirm Basic", self
-        )
+        self.confirm_basic_action = QAction("Confirm All &Basic Matches...", self)
         self.confirm_basic_action.setToolTip(
             "Confirm every Basic match that has exactly one candidate file"
         )
@@ -1740,7 +1805,6 @@ class MainWindow(QMainWindow):
 
         self.toolbar.addAction(self.rescan_action)
         self.toolbar.addAction(self.plex_action)
-        self.toolbar.addAction(self.directors_action)
         self.toolbar.addSeparator()
         self.link_action = QAction(
             style.standardIcon(QStyle.SP_FileLinkIcon), "Link to Movie", self
@@ -1750,20 +1814,23 @@ class MainWindow(QMainWindow):
         )
         self.link_action.triggered.connect(self._link_selected_files)
 
-        self.autofind_action = QAction(
-            style.standardIcon(QStyle.SP_FileDialogContentsView), "Auto-Find", self
-        )
+        self.autofind_action = QAction(page_with_magnifier_icon(style), "Auto-Find", self)
         self.autofind_action.setToolTip(
             "Auto-Find on Letterboxd & Link (F): look up the selected file(s) on "
             "Letterboxd from their file names, check the match, and link them"
         )
         self.autofind_action.triggered.connect(self.auto_find_and_link)
 
-        self.toolbar.addAction(self.confirm_strong_action)
-        self.toolbar.addAction(self.confirm_basic_action)
         self.toolbar.addAction(self.link_action)
         self.toolbar.addAction(self.autofind_action)
         self.addToolBar(Qt.TopToolBarArea, self.toolbar)
+
+        # Menu bar items sized like other Windows programs (see
+        # CompactMenuBarStyle). The proxy is built on a fresh copy of the
+        # current style, because a proxy takes ownership of its base style
+        # and the application's own style must not be handed over.
+        self._menu_bar_style = CompactMenuBarStyle(QStyleFactory.create(self.style().name()))
+        self.menuBar().setStyle(self._menu_bar_style)
 
         # File menu first, so it sits leftmost like in other programs.
         file_menu = self.menuBar().addMenu("&File")
@@ -2884,6 +2951,11 @@ class MainWindow(QMainWindow):
         font = QFont(self.base_font)
         font.setPointSizeF(self.base_font.pointSizeF() * self.zoom_factor)
         QApplication.setFont(font)  # updates every widget without its own font
+        # ...except menus: the menu bar and every dropdown and right-click
+        # menu keep the normal Windows size at any zoom, like other programs.
+        # (Set after the line above, which clears per-class fonts.)
+        QApplication.setFont(self.base_font, "QMenuBar")
+        QApplication.setFont(self.base_font, "QMenu")
 
         # The search box has its own, larger font, so it's resized by hand.
         search_font = QFont(font)
