@@ -53,6 +53,12 @@ Keys (with file rows selected in the list):
 On a fresh install (no config.json or no movies.db) the setup window
 (setup_wizard.py) opens first; File > Setup reopens it.
 
+File > Sync Settings switches on syncing your decisions (confirmations,
+manually added movies, Letterboxd exports) with your other computers through
+a shared folder such as Dropbox's; see sync.py. When it's on, Bridge syncs at
+startup, a few seconds after each change, every couple of minutes, and on
+closing. File > Sync Now does it straight away.
+
 Run with:  python app.py
 Requires:  python -m pip install PySide6
 """
@@ -129,6 +135,7 @@ import config
 import everything_search
 import scanner
 import setup_wizard
+import sync
 from settings import load_settings, save_settings
 from tasks import TaskWorker
 
@@ -186,6 +193,11 @@ ZOOM_MAX = 3.0
 # than this many seconds (or has never been timed). A quick scan makes a
 # misclick harmless, so it just runs.
 CONFIRM_RESCAN_IF_SLOWER_THAN = 15
+
+# Sync timing (milliseconds): how long after your last change the decisions
+# are synced, and how often the shared folder is checked while Bridge is open.
+SYNC_DELAY_MS = 3000
+SYNC_EVERY_MS = 2 * 60 * 1000
 
 # Where each movie row keeps its movie id (for "Refresh Search Results").
 # Qt.UserRole + 1 to + 4 are already taken (see _fill_tree and FileTree).
@@ -1010,6 +1022,121 @@ class FileTree(QTreeWidget):
         painter.restore()
 
 
+class SyncDialog(QDialog):
+    """File > Sync Settings: switch sync on or off, pick the shared folder,
+    and name this computer. See sync.py for how syncing works.
+
+    Only config.json is changed here; the window runs the actual sync after
+    the dialog closes (see MainWindow.sync_settings).
+    """
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.setWindowTitle("Sync Settings")
+        current = sync.load_settings()
+        cfg = config.load_config()
+
+        self.enabled_box = QCheckBox("Sync with other computers through a shared folder")
+        self.enabled_box.setChecked(current.enabled)
+        self.folder_box = QLineEdit(cfg.get("sync_folder", ""))
+        self.folder_box.setPlaceholderText(r"e.g. ...\Dropbox\Bridge Sync")
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(self._browse)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self.folder_box, 1)
+        folder_row.addWidget(browse)
+        self.machine_box = QLineEdit(current.machine)
+        self.machine_box.setToolTip(
+            "How this computer is named in the sync folder. Each computer needs its own name."
+        )
+
+        form = QFormLayout()
+        form.addRow("Shared folder:", folder_row)
+        form.addRow("This computer:", self.machine_box)
+
+        explain = QLabel(
+            "Use a folder that Dropbox, OneDrive or a similar program keeps in step "
+            "between your computers. Bridge only reads and writes files there; that "
+            "program does the copying.<br><br>"
+            "<b>Shared:</b> confirmed and deconfirmed files, manually added movies, "
+            "Letterboxd exports.<br>"
+            "<b>Kept on this computer:</b> drives and scan results, Plex, Everything, "
+            "window layout."
+        )
+        explain.setWordWrap(True)
+
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._show_status()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.enabled_box)
+        layout.addLayout(form)
+        layout.addWidget(explain)
+        layout.addWidget(self.status)
+        layout.addStretch(1)
+        layout.addWidget(buttons)
+
+        self.enabled_box.toggled.connect(self._update_enabled)
+        self._update_enabled()
+        self.resize(560, 0)
+
+    def _update_enabled(self):
+        on = self.enabled_box.isChecked()
+        for widget in (self.folder_box, self.machine_box):
+            widget.setEnabled(on)
+
+    def _browse(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Choose the shared sync folder", self.folder_box.text() or str(Path.home())
+        )
+        if chosen:
+            self.folder_box.setText(str(Path(chosen)))
+
+    def _show_status(self):
+        """Last sync, and which computers already use the folder."""
+        lines = []
+        last = sync.last_sync_time(DB_PATH)
+        lines.append(f"<b>Last synced:</b> {local_date(last)[1] if last else 'never'}")
+        folder = Path(self.folder_box.text()) if self.folder_box.text() else None
+        if folder and (folder / sync.DECISIONS_DIR).is_dir():
+            computers = sync.list_computers(folder)
+            if computers:
+                me = sync.safe_name(self.machine_box.text())
+                listed = ", ".join(
+                    f"{name}{' (this one)' if name == me else ''}: {when:%Y-%m-%d %H:%M}"
+                    for name, when in computers.items()
+                )
+                lines.append(f"<b>Computers in this folder:</b> {listed}")
+        self.status.setText("<br>".join(lines))
+
+    def accept(self):
+        folder = self.folder_box.text().strip().strip('"')
+        if self.enabled_box.isChecked():
+            if not folder or not Path(folder).is_dir():
+                QMessageBox.warning(self, "Sync Settings", "Choose a folder that exists.")
+                return
+            if Path(folder).resolve().is_relative_to(config.HERE.resolve()):
+                # Bridge's own folder (or data/) would sync movies.db itself,
+                # which is exactly what this design avoids.
+                QMessageBox.warning(
+                    self, "Sync Settings",
+                    "Choose a folder outside Bridge's own folder.",
+                )
+                return
+        config.save_config({
+            "sync_enabled": self.enabled_box.isChecked(),
+            "sync_folder": folder,
+            "machine_name": sync.safe_name(self.machine_box.text()),
+        })
+        super().accept()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, conn):
         super().__init__()
@@ -1060,6 +1187,24 @@ class MainWindow(QMainWindow):
             # on screen (so the width of the list is known).
             QTimer.singleShot(0, self.fit_columns)
         self._ready = True
+
+        # Sync (when switched on, see sync.py): once at startup, a few
+        # seconds after each change you make (SYNC_DELAY_MS, so a burst of
+        # confirmations becomes one sync), and every SYNC_EVERY_MS to pick up
+        # what the other computers did while this one stays open.
+        self.sync_timer = QTimer(self)
+        self.sync_timer.setSingleShot(True)
+        self.sync_timer.setInterval(SYNC_DELAY_MS)
+        self.sync_timer.timeout.connect(lambda: self.run_sync(auto=True))
+        self.sync_heartbeat = QTimer(self)
+        self.sync_heartbeat.setInterval(SYNC_EVERY_MS)
+        self.sync_heartbeat.timeout.connect(lambda: self.run_sync(auto=True))
+        self.sync_heartbeat.start()
+        self._offered_exports = set()  # shared exports already offered this session
+        self._closing = False          # True during closeEvent's last sync
+        self._update_sync_label()
+        QTimer.singleShot(200, lambda: self.run_sync(auto=True))
+
         # Once the window is up, offer to merge any manually added movies that
         # now appear in the Letterboxd list (e.g. after re-running database.py).
         QTimer.singleShot(400, self.check_merges)
@@ -1390,6 +1535,14 @@ class MainWindow(QMainWindow):
             self._worker.cancel_event.set()
             self._thread.quit()
             self._thread.wait(15000)  # give it a moment to wind down
+        # A last sync, so changes from the last few seconds reach the sync
+        # folder before this computer is switched off. (Skipped if a task
+        # was still running: run_sync waits for tasks, and the next start
+        # syncs anyway.)
+        self._closing = True
+        self.sync_timer.stop()
+        self.sync_heartbeat.stop()
+        self.run_sync(auto=True)
         self.save_now()
         super().closeEvent(event)
 
@@ -1838,8 +1991,21 @@ class MainWindow(QMainWindow):
         self.import_action.setToolTip(
             "Load a Letterboxd export (the .zip as downloaded, or its ratings.csv)"
         )
-        self.import_action.triggered.connect(self.import_letterboxd)
+        # lambda: `triggered` sends a `checked` flag that would otherwise land
+        # in import_letterboxd's `chosen` argument.
+        self.import_action.triggered.connect(lambda: self.import_letterboxd())
         file_menu.addAction(self.import_action)
+        file_menu.addSeparator()
+        self.sync_now_action = QAction("S&ync Now", self)
+        self.sync_now_action.setToolTip(
+            "Swap confirmations and manually added movies with your other computers now"
+        )
+        self.sync_now_action.triggered.connect(lambda: self.run_sync(auto=False))
+        file_menu.addAction(self.sync_now_action)
+        self.sync_settings_action = QAction("Sync Se&ttings...", self)
+        self.sync_settings_action.setToolTip("Switch sync on or off and choose the shared folder")
+        self.sync_settings_action.triggered.connect(self.sync_settings)
+        file_menu.addAction(self.sync_settings_action)
         file_menu.addSeparator()
         self.setup_action = QAction("&Setup...", self)
         self.setup_action.setToolTip("Everything, Letterboxd and Plex settings (sign in to Plex)")
@@ -1894,6 +2060,11 @@ class MainWindow(QMainWindow):
         confirm_menu.addSeparator()
         confirm_menu.addAction(self.confirm_strong_action)
         confirm_menu.addAction(self.confirm_basic_action)
+
+        # Sync state on the right of the status bar ("Synced 14:32"); hidden
+        # while sync is off.
+        self.sync_label = QLabel()
+        self.statusBar().addPermanentWidget(self.sync_label)
 
         # Progress widgets on the right of the status bar, hidden until needed.
         self.task_label = QLabel()
@@ -2141,25 +2312,31 @@ class MainWindow(QMainWindow):
         # It only asks about merges you haven't already said No to.
         self.check_merges()
 
-    def import_letterboxd(self):
+    def import_letterboxd(self, chosen=None):
         """File > Import Letterboxd Data: pick an export and load it.
 
         Replaces the old routine of unzipping by hand and running
         movie_list_export.py then database.py. The steps run in the
         background: back up movies.db, put the export in
         data/letterboxd-exports/, build MovieList.json, load it.
+
+        `chosen` skips the file picker (used for an export that another
+        computer shared through the sync folder). With sync on, the export
+        is also copied into the sync folder for your other computers.
         """
         if self._thread is not None:
             self._flash_status("Wait for the current task to finish first.")
             return
-        chosen, _filter = QFileDialog.getOpenFileName(
-            self, "Import Letterboxd Data", str(Path.home() / "Downloads"),
-            "Letterboxd export (*.zip ratings.csv);;All files (*)",
-        )
+        if chosen is None:
+            chosen, _filter = QFileDialog.getOpenFileName(
+                self, "Import Letterboxd Data", str(Path.home() / "Downloads"),
+                "Letterboxd export (*.zip ratings.csv);;All files (*)",
+            )
         if not chosen:
             return
+        sync_settings = sync.load_settings()
 
-        def task(progress, _note, _cancel):
+        def task(progress, note, _cancel):
             # Imported here, like the Plex code: only needed for this task.
             import database
             import movie_list_export
@@ -2175,6 +2352,11 @@ class MainWindow(QMainWindow):
             progress(3, 4, "Loading films into the database")
             summary = database.load_movie_list()
             summary.update(folder=folder, backup=backup, lines=lines)
+            if sync_settings.enabled:
+                try:
+                    sync.share_export(folder, sync_settings.folder)
+                except OSError as error:
+                    note(f"The export was loaded, but couldn't be copied to the sync folder:\n{error}")
             return summary
 
         self._start_task("Importing Letterboxd data", task, self._import_done)
@@ -2246,6 +2428,133 @@ class MainWindow(QMainWindow):
             self._after_data_change()
             self.check_merges()
 
+    # ------------------------------------------------------------------
+    # Sync (see sync.py)
+    # ------------------------------------------------------------------
+    def sync_settings(self):
+        """File > Sync Settings: change them, then sync straight away."""
+        if self._thread is not None:
+            self._flash_status("Wait for the current task to finish first.")
+            return
+        if SyncDialog(self).exec():
+            self._update_sync_label()
+            if sync.load_settings().enabled:
+                self.run_sync(auto=False)
+
+    def schedule_sync(self):
+        """Sync a few seconds from now (restarts the wait if already waiting)."""
+        if sync.load_settings().enabled:
+            self.sync_timer.start()
+
+    def run_sync(self, auto=False):
+        """Swap decisions with the other computers through the sync folder.
+
+        `auto` is True for the automatic syncs: those never pop up a message;
+        a problem (e.g. Dropbox's folder not there) shows in the status bar.
+        File > Sync Now (auto=False) explains what happened.
+        """
+        settings = sync.load_settings()
+        if not settings.enabled:
+            self._update_sync_label()
+            if not auto:
+                self.sync_settings()  # nothing to sync with yet: offer to set it up
+            return
+        if self._thread is not None:
+            # A scan or lookup may be writing to movies.db right now; sync
+            # when it's done instead (see _on_task_finished).
+            if not auto:
+                self._flash_status("Sync will run when the current task finishes.")
+            return
+
+        import database  # for its backup function
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            result = sync.sync_now(DB_PATH, settings.folder, settings.machine,
+                                   backup=database.backup_database)
+        except (sync.SyncError, sqlite3.Error, OSError) as error:
+            QApplication.restoreOverrideCursor()
+            self.sync_label.setText("Sync: problem")
+            self.sync_label.setToolTip(str(error))
+            self.sync_label.show()
+            if not auto:
+                QMessageBox.warning(self, "Sync", f"Couldn't sync:\n\n{error}")
+            return
+        QApplication.restoreOverrideCursor()
+        self._update_sync_label(result)
+
+        if result.first_time:
+            self._share_newest_export(settings)
+        if result.applied:
+            self.refresh_keep_position()
+            noun = "change" if result.applied == 1 else "changes"
+            self._flash_status(f"Synced: {result.applied} {noun} from your other computers.")
+        elif not auto:
+            self._flash_status("Synced: already up to date." if not result.published
+                               else f"Synced: shared {result.published} change(s).")
+        if result.first_time and not auto:
+            text = (f"Shared {result.published} decisions from this computer and applied "
+                    f"{result.applied} from others.")
+            if result.waiting:
+                text += (f"\n\n{result.waiting} are for films not in this library yet; they're "
+                         "applied once the same Letterboxd export is loaded here.")
+            if result.backup:
+                text += f"\n\nmovies.db was backed up first, to data/backups/{result.backup.name}."
+            QMessageBox.information(self, "Sync", text)
+        self._offer_shared_export(settings)
+
+    def _update_sync_label(self, result=None):
+        """The status bar's "Synced 14:32" (hidden while sync is off)."""
+        settings = sync.load_settings()
+        if not settings.enabled:
+            self.sync_label.hide()
+            return
+        last = sync.last_sync_time(DB_PATH)
+        if last:
+            day, moment = local_date(last)
+            # Just the time when it was today, otherwise the date too.
+            today = datetime.now().strftime("%Y-%m-%d")
+            self.sync_label.setText(f"Synced {moment[11:] if day == today else moment}")
+        else:
+            self.sync_label.setText("Not synced yet")
+        tip = f"Syncing through {settings.folder} as {settings.machine}"
+        if result is not None and result.waiting:
+            tip += (f"\n{result.waiting} decision(s) wait for films that aren't in this "
+                    "library yet (load the newest Letterboxd export)")
+        self.sync_label.setToolTip(tip)
+        self.sync_label.show()
+
+    def _share_newest_export(self, settings):
+        """First sync with a folder: share this computer's newest export, so a
+        computer that joins later can load it straight from the sync folder."""
+        import movie_list_export
+        newest = movie_list_export.newest_export()
+        if newest is None:
+            return
+        try:
+            sync.share_export(newest, settings.folder)
+        except OSError as error:
+            self._flash_status(f"Couldn't copy the Letterboxd export to the sync folder: {error}")
+
+    def _offer_shared_export(self, settings):
+        """Another computer shared a newer Letterboxd export: offer to load it."""
+        if self._closing:
+            return
+        try:
+            shared = sync.incoming_export(settings.folder, config.EXPORTS_FOLDER)
+        except OSError:
+            return
+        if shared is None or shared.name in self._offered_exports:
+            return
+        self._offered_exports.add(shared.name)  # ask once per session
+        answer = QMessageBox.question(
+            self, "Sync",
+            f"A newer Letterboxd export was shared from another computer:\n\n{shared.name}\n\n"
+            "Load it now? (movies.db is backed up first, as with File > Import.)",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+        )
+        if answer == QMessageBox.Yes:
+            self.import_letterboxd(chosen=str(shared))
+
     def _after_data_change(self):
         """New data is in the database: rebuild the sidebar and the list."""
         self._rebuild_filter_sections()
@@ -2277,6 +2586,8 @@ class MainWindow(QMainWindow):
         self.refresh_selected_action.setEnabled(not running)
         self.import_action.setEnabled(not running)
         self.setup_action.setEnabled(not running)
+        self.sync_now_action.setEnabled(not running)
+        self.sync_settings_action.setEnabled(not running)
         self.task_label.setText(f"{self._task_text}..." if running else "")
         self.task_progress.setRange(0, 0)  # "busy" animation until real numbers arrive
         for widget in (self.task_label, self.task_progress, self.cancel_button):
@@ -2316,14 +2627,23 @@ class MainWindow(QMainWindow):
 
         if self._task_notes:
             QMessageBox.information(self, self._task_text, "\n".join(self._task_notes))
+        # Tasks can change shared decisions too (an import, Find Letterboxd
+        # Links), and an automatic sync skipped while the task ran is due.
+        self.schedule_sync()
 
     # ------------------------------------------------------------------
     # Confirming files and linking unmatched ones
     # ------------------------------------------------------------------
     def _write_links(self, action):
-        """Run a database change through links.py. Returns (ok, result)."""
+        """Run a database change through links.py. Returns (ok, result).
+
+        Every decision you make goes through here, so this is also where a
+        sync gets scheduled (a few seconds later, see schedule_sync).
+        """
         try:
-            return True, links.run_write(DB_PATH, action)
+            result = links.run_write(DB_PATH, action)
+            self.schedule_sync()
+            return True, result
         except sqlite3.Error as error:
             QMessageBox.warning(
                 self, "Couldn't save",
