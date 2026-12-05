@@ -8,7 +8,8 @@ writes plain files in the folder, and they do the copying.
 
 What is shared, and what isn't:
   shared   confirmed / deconfirmed files, manually added movies (with their
-           Letterboxd link and directors), and Letterboxd exports.
+           Letterboxd link), directors (so Get Directors reads each film's
+           page on one computer only), and Letterboxd exports.
   local    everything a scan finds (drives, paths, Plex), config.json, the
            window layout. Each computer has its own drives, so those differ.
 
@@ -49,7 +50,9 @@ Each line looks like:
    "key": ["file", "Heat", 1995, "heat (1995).mkv", 9876543210],
    "value": "confirmed", "name": "Heat (1995).mkv"}
   value: "confirmed", "deconfirmed" or null (neither) for a file;
-         {"url": ..., "directors": ...} or null (removed) for a manual movie.
+         {"url": ..., "directors": ...} or null (removed) for a manual movie;
+         the directors text for ["directors", title, year]. Directors are
+         never shared as null: missing only means "not looked up here yet".
 Times are UTC, written like SQLite's datetime('now'), so they sort as text.
 """
 
@@ -65,7 +68,9 @@ from pathlib import Path
 import config
 import links
 
-FORMAT = 1                      # bump if the line format ever changes
+# Bump when the lines gain something an older Bridge would misread, so the
+# older one stops with "update Bridge" instead. 2 = directors added.
+FORMAT = 2
 MARKER_NAME = "bridge-sync.json"
 DECISIONS_DIR = "decisions"
 EXPORTS_DIR = "letterboxd-exports"
@@ -164,6 +169,11 @@ def prepare_folder(folder):
                 "This sync folder was set up by a newer version of Bridge. "
                 "Update Bridge on this computer to use it."
             )
+        if found < FORMAT:
+            # Older lines are still read fine; marking the folder as the new
+            # format makes older copies of Bridge ask to be updated.
+            marker.write_text(json.dumps({"app": "Bridge", "format": FORMAT}, indent=2),
+                              encoding="utf-8")
     else:
         marker.write_text(json.dumps({"app": "Bridge", "format": FORMAT}, indent=2), encoding="utf-8")
     (folder / DECISIONS_DIR).mkdir(exist_ok=True)
@@ -208,7 +218,18 @@ def read_state(conn):
     ):
         key = _key_text(["manual", title, year])
         state[key] = ({"url": url, "directors": directors}, added, None)
+    # Directors found by Get Directors (or typed in for a manual movie), so
+    # each film's Letterboxd page only has to be read on one computer.
+    for title, year, directors, checked in conn.execute(
+        "SELECT title, year, directors, directors_checked FROM movies "
+        "WHERE directors IS NOT NULL AND directors != ''"
+    ):
+        state[_key_text(["directors", title, year])] = (directors, checked, None)
     return state
+
+
+def _is_directors(key):
+    return key.startswith('["directors"')
 
 
 # ----------------------------------------------------------------------
@@ -302,6 +323,18 @@ def _apply(conn, events):
     here = {}
     for path, size in conn.execute("SELECT path, size_bytes FROM disk_files"):
         here.setdefault((links.filename_of(path).casefold(), size), path)
+    # Directors: copied in, marked as checked so Get Directors skips the film.
+    for event in events:
+        key = json.loads(event.key)
+        if key[0] != "directors":
+            continue
+        movie_id = ids.get((key[1], key[2]))
+        if movie_id is None:
+            waiting.append(event)
+            continue
+        conn.execute("UPDATE movies SET directors = ?, directors_checked = ? WHERE id = ?",
+                     (event.value, event.at, movie_id))
+
     confirm, deconfirm, neither = [], [], []
     for event in events:
         key = json.loads(event.key)
@@ -371,7 +404,9 @@ def sync_now(db_path, folder, machine, backup=None, now=None):
             before = baseline.get(key)
             if before is not None and before[0] == value:
                 continue
-            if before is None and value is None:
+            if value is None and (before is None or _is_directors(key)):
+                # Nothing to say; and for directors, "none here" only means
+                # "not looked up here yet", which must never wipe them elsewhere.
                 continue
             # The time the decision was really made, when movies.db knows it
             # and it's after the last synced one; otherwise "now".
@@ -392,6 +427,8 @@ def sync_now(db_path, folder, machine, backup=None, now=None):
         # --- 3. Newest wins ------------------------------------------
         to_apply = []
         for key, event in latest.items():
+            if event.value is None and _is_directors(key):
+                continue  # never shared on purpose, see step 1
             before = baseline.get(key)
             if before is not None and event.order() <= (before[1], before[2]):
                 continue  # this computer already has a newer (or the same) decision

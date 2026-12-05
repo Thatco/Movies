@@ -1059,7 +1059,7 @@ class SyncDialog(QDialog):
             "between your computers. Bridge only reads and writes files there; that "
             "program does the copying.<br><br>"
             "<b>Shared:</b> confirmed and deconfirmed files, manually added movies, "
-            "Letterboxd exports.<br>"
+            "directors, Letterboxd exports.<br>"
             "<b>Kept on this computer:</b> drives and scan results, Plex, Everything, "
             "window layout."
         )
